@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ClassBell</string>
+    <string name="add_routine">Add routine</string>
+    <string name="next_class_label">Next class</string>
+    <string name="empty_routine_hint">Add a routine photo or load a sample routine to start getting class alerts.</string>
+    <string name="notif_channel_name">Class Reminders</string>
+    <string name="notif_channel_desc">High-visibility classroom and exam reminders</string>
+    <string name="alarm_channel_name">ClassBell Alarm</string>
+    <string name="alarm_ringing_now">Class starting soon</string>
+    <string name="notif_starts_in">Starts in %1$s min</string>
+    <string name="notif_tomorrow_exam">Tomorrow exam reminder</string>
+    <string name="action_snooze">Snooze %1$d min</string>
+    <string name="action_skip_today">Skip today</string>
+    <string name="action_open">Open</string>
+    <string name="action_dismiss">Dismiss</string>
+    <string name="share_routine_classmates">Share Routine with Classmates</string>
+    <string name="import_shared_title">Import classmate routine?</string>
+    <string name="import_shared_desc">This verified routine was shared by a classmate. Import it completely offline with zero AI quota.</string>
+    <string name="action_import_offline">Import Offline</string>
+    <string name="privacy_consent_title">Photo analysis notice</string>
+    <string name="privacy_consent_body">Your routine photo is sent via our secure proxy to Google Gemini only to read the table. Do not include personal information. Nothing is stored on any server.</string>
+    <string name="action_analyze_now">Analyze photo</string>
+    <string name="action_scan_camera">Scan with camera</string>
+    <string name="action_pick_gallery">Pick 1–4 photos</string>
+    <string name="banner_reminders_warning">Reminders may not work reliably. Tap Reliability to grant exact alarm &amp; notification access.</string>
+    <string name="test_reminder_1_min">Send a test reminder in 1 minute</string>
+</resources>

@@ -1,0 +1,10 @@
+name = "classbell-proxy"
+main = "src/worker.ts"
+compatibility_date = "2025-11-01"
+
+[vars]
+ALLOWED_ORIGIN = "*"
+
+# Configure secrets via Wrangler CLI (never commit secrets here):
+# npx wrangler secret put GEMINI_API_KEY
+# npx wrangler secret put APP_SECRET

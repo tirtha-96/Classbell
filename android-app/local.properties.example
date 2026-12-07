@@ -1,0 +1,3 @@
+# Copy to local.properties (gitignored) — NEVER commit real secrets
+PROXY_BASE_URL=https://classbell-proxy.sid211136.workers.dev
+APP_SECRET=replace-with-your-worker-app-secret

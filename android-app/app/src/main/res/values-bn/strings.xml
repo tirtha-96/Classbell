@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ক্লাসবেল</string>
+    <string name="add_routine">রুটিন যোগ করুন</string>
+    <string name="next_class_label">পরবর্তী ক্লাস</string>
+    <string name="empty_routine_hint">ক্লাস অ্যালার্ট পেতে রুটিনের ছবি যোগ করুন অথবা নমুনা রুটিন লোড করুন।</string>
+    <string name="notif_channel_name">ক্লাস রিমাইন্ডার</string>
+    <string name="notif_channel_desc">কক্ষ নম্বর ও সময়সহ ক্লাস ও পরীক্ষার রিমাইন্ডার</string>
+    <string name="alarm_channel_name">ক্লাসবেল অ্যালার্ম</string>
+    <string name="alarm_ringing_now">ক্লাস শুরু হতে যাচ্ছে</string>
+    <string name="notif_starts_in">%1$s মিনিটে শুরু</string>
+    <string name="notif_tomorrow_exam">আগামীকালের পরীক্ষার রিমাইন্ডার</string>
+    <string name="action_snooze">%1$d মি. স্নুজ</string>
+    <string name="action_skip_today">আজ বাদ দিন</string>
+    <string name="action_open">খুলুন</string>
+    <string name="action_dismiss">বন্ধ করুন</string>
+    <string name="share_routine_classmates">সহপাঠীদের সাথে রুটিন শেয়ার করুন</string>
+    <string name="import_shared_title">সহপাঠীর রুটিন ইম্পোর্ট করবেন?</string>
+    <string name="import_shared_desc">এই যাচাইকৃত রুটিনটি অফলাইনেই ১ ট্যাপে যুক্ত হবে, কোনো ইন্টারনেট বা কোটা লাগবে না।</string>
+    <string name="action_import_offline">অফলাইনে যুক্ত করুন</string>
+    <string name="privacy_consent_title">ছবি বিশ্লেষণ সংক্রান্ত তথ্য</string>
+    <string name="privacy_consent_body">আপনার রুটিনের ছবিটি কেবল টেবিল পড়ার জন্য আমাদের প্রক্সির মাধ্যমে Google Gemini-তে পাঠানো হয়। ব্যক্তিগত তথ্য যুক্ত করবেন না। কোনো সার্ভারে ছবি সংরক্ষণ করা হয় না।</string>
+    <string name="action_analyze_now">বিশ্লেষণ শুরু করুন</string>
+    <string name="action_scan_camera">ক্যামেরা দিয়ে স্ক্যান</string>
+    <string name="action_pick_gallery">গ্যালারি থেকে ১–৪টি ছবি</string>
+    <string name="banner_reminders_warning">রিমাইন্ডার ঠিকমতো কাজ নাও করতে পারে। অনুমতি দিতে চেকলিস্ট দেখুন।</string>
+    <string name="test_reminder_1_min">১ মিনিটে টেস্ট রিমাইন্ডার পাঠান</string>
+</resources>

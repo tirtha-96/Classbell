@@ -1,0 +1,95 @@
+package com.classbell.bd.data.local
+
+import androidx.room.Entity
+import androidx.room.ForeignKey
+import androidx.room.Index
+import androidx.room.PrimaryKey
+import kotlinx.serialization.Serializable
+
+@Serializable
+enum class RoutineType { WEEKLY, EXAM }
+
+@Serializable
+enum class EntryKind { CLASS, LAB, EXAM }
+
+@Serializable
+enum class DayCode(val labelEn: String, val labelBn: String, val javaDayValue: Int) {
+    SAT("Saturday", "শনিবার", 6),
+    SUN("Sunday", "রবিবার", 7),
+    MON("Monday", "সোমবার", 1),
+    TUE("Tuesday", "মঙ্গলবার", 2),
+    WED("Wednesday", "বুধবার", 3),
+    THU("Thursday", "বৃহস্পতিবার", 4),
+    FRI("Friday", "শুক্রবার", 5);
+
+    companion object {
+        fun fromIsoDay(dayOfWeekValue: Int): DayCode =
+            entries.firstOrNull { it.javaDayValue == dayOfWeekValue } ?: SAT
+    }
+}
+
+enum class ReminderMode { NOTIFICATION_ONLY, NOTIFICATION_AND_ALARM }
+enum class AppTheme { SYSTEM, LIGHT, DARK }
+enum class AppLanguage(val tag: String) { EN("en"), BN("bn") }
+
+@Entity(tableName = "routines")
+data class RoutineEntity(
+    @PrimaryKey val id: String,
+    val title: String,
+    val type: RoutineType,
+    val createdAt: Long,
+    val selectedSectionsCsv: String = "",
+    val validFromEpochDay: Long? = null,
+    val validToEpochDay: Long? = null,
+    val isActive: Boolean = true,
+    val savedPhotoUri: String? = null
+)
+
+@Entity(
+    tableName = "class_entries",
+    foreignKeys = [
+        ForeignKey(
+            entity = RoutineEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["routineId"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ],
+    indices = [Index("routineId")]
+)
+data class ClassEntryEntity(
+    @PrimaryKey val id: String,
+    val routineId: String,
+    val kind: EntryKind = EntryKind.CLASS,
+    val subjectName: String,
+    val subjectCode: String? = null,
+    val teacher: String? = null,
+    val room: String? = null,
+    val building: String? = null,
+    val section: String? = null,
+    val dayOfWeek: DayCode? = null,
+    val dateIso: String? = null,
+    val startMinutes: Int,
+    val endMinutes: Int,
+    val colorSeed: Int,
+    val enabled: Boolean = true,
+    val leadMinutesOverride: Int? = null,
+    val alarmOverride: Boolean? = null,
+    val needsReview: Boolean = false,
+    val reviewReason: String? = null,
+    val confidence: Double = 1.0,
+    val sourceText: String? = null
+)
+
+@Entity(tableName = "skipped_occurrences", primaryKeys = ["entryId", "dateIso"])
+data class SkippedOccurrenceEntity(
+    val entryId: String,
+    val dateIso: String
+)
+
+@Entity(tableName = "analysis_cache")
+data class AnalysisCacheEntity(
+    @PrimaryKey val imageHash: String,
+    val responseJson: String,
+    val cachedAt: Long
+)

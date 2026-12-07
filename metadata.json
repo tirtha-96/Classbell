@@ -1,0 +1,6 @@
+{
+  "name": "ClassBell (ক্লাসবেল)",
+  "description": "Zero-setup class routine and exam schedule reminder app for Bangladeshi students, turning timetable photos into reliable offline pop-up alerts and alarms.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
