@@ -14,6 +14,31 @@ export function jsDayToDayCode(jsDay: number): DayCode {
   return map[jsDay] ?? "SUN";
 }
 
+export function matchesSectionAndGroup(
+  entry: Pick<ClassEntry, "section" | "groupTag">,
+  selectedSections: string[],
+  selectedGroups?: string[]
+): boolean {
+  if (selectedSections.length > 0 && entry.section) {
+    const secNorm = entry.section.trim().toLowerCase();
+    const matchesSec = selectedSections.some((s) => s.trim().toLowerCase() === secNorm);
+    if (!matchesSec) return false;
+  }
+
+  if (selectedGroups && selectedGroups.length > 0 && entry.groupTag) {
+    const tokens = entry.groupTag
+      .split(/[/,&]+/)
+      .map((t) => t.trim().toLowerCase())
+      .filter(Boolean);
+    if (tokens.length > 0) {
+      const matchesGroup = selectedGroups.some((g) => tokens.includes(g.trim().toLowerCase()));
+      if (!matchesGroup) return false;
+    }
+  }
+
+  return true;
+}
+
 export function getNextClassOccurrence(
   routines: Routine[],
   entries: ClassEntry[],
@@ -41,7 +66,7 @@ export function getNextClassOccurrence(
       if (!entry.enabled) continue;
       const routine = activeRoutineMap.get(entry.routineId);
       if (!routine) continue;
-      if (routine.selectedSections.length > 0 && entry.section && !routine.selectedSections.includes(entry.section)) {
+      if (!matchesSectionAndGroup(entry, routine.selectedSections, routine.selectedGroups)) {
         continue;
       }
 
@@ -71,7 +96,7 @@ export function getNextClassOccurrence(
 
 async function loadDrawableImage(file: File): Promise<{ width: number; height: number; draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void; cleanup: () => void }> {
   try {
-    const bitmap = await createImageBitmap(file);
+    const bitmap = await createImageBitmap(file, { imageOrientation: "from-image" });
     return {
       width: bitmap.width,
       height: bitmap.height,
@@ -100,11 +125,37 @@ async function loadDrawableImage(file: File): Promise<{ width: number; height: n
   }
 }
 
+async function readFileAsBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      resolve(result.split(",")[1] ?? "");
+    };
+    reader.onerror = () => reject(new Error("Could not read file"));
+    reader.readAsDataURL(file);
+  });
+}
+
 export async function preprocessImageFile(
   file: File,
   maxLongSide = 2048,
   quality = 0.85
 ): Promise<{ mimeType: string; base64: string; dataUrl: string; hash: string }> {
+  const isPdf =
+    file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+
+  if (isPdf) {
+    const base64 = await readFileAsBase64(file);
+    const dataUrl = `data:application/pdf;base64,${base64}`;
+    const msgUint8 = new TextEncoder().encode(base64.slice(0, 8192) + base64.length);
+    const hashBuffer = await crypto.subtle.digest("SHA-256", msgUint8);
+    const hash = Array.from(new Uint8Array(hashBuffer))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+    return { mimeType: "application/pdf", base64, dataUrl, hash };
+  }
+
   const loaded = await loadDrawableImage(file);
   try {
     const longSide = Math.max(loaded.width, loaded.height);
@@ -119,7 +170,10 @@ export async function preprocessImageFile(
     if (!ctx) throw new Error("Canvas unavailable");
     loaded.draw(ctx, w, h);
 
-    const dataUrl = canvas.toDataURL("image/jpeg", quality);
+    let dataUrl = canvas.toDataURL("image/jpeg", quality);
+    if (dataUrl.length > 4_000_000) {
+      dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+    }
     const base64 = dataUrl.split(",")[1] ?? "";
 
     const msgUint8 = new TextEncoder().encode(base64.slice(0, 8192) + base64.length);
@@ -140,6 +194,8 @@ export interface CrSharePayload {
   title: string;
   type: "weekly" | "exam";
   sections: string[];
+  groups?: string[];
+  availableGroups?: Record<string, string[]>;
   entries: Array<{
     k: "class" | "lab" | "exam";
     n: string;
@@ -148,6 +204,13 @@ export interface CrSharePayload {
     r?: string | null;
     b?: string | null;
     s?: string | null;
+    g?: string | null;
+    a?: boolean;
+    cr?: number | null;
+    bw?: boolean;
+    ha?: boolean;
+    al?: string | null;
+    alts?: string[];
     d?: DayCode | null;
     dt?: string | null;
     st: number;
@@ -163,6 +226,8 @@ export function encodeCrRoutineJson(routine: Routine, entries: ClassEntry[]): st
     title: routine.title,
     type: routine.type,
     sections: routine.selectedSections,
+    groups: routine.selectedGroups?.length ? routine.selectedGroups : undefined,
+    availableGroups: routine.availableGroups,
     entries: relevant.map((e) => ({
       k: e.kind,
       n: e.subjectName,
@@ -171,6 +236,13 @@ export function encodeCrRoutineJson(routine: Routine, entries: ClassEntry[]): st
       r: e.room ?? undefined,
       b: e.building ?? undefined,
       s: e.section ?? undefined,
+      g: e.groupTag ?? undefined,
+      a: e.isAmbiguous || undefined,
+      cr: typeof e.creditHours === "number" ? e.creditHours : undefined,
+      bw: e.isBiweekly || undefined,
+      ha: e.hasAlternative || undefined,
+      al: e.alternativeLabel ?? undefined,
+      alts: e.alternatives?.length ? e.alternatives : undefined,
       d: e.dayOfWeek ?? undefined,
       dt: e.date ?? undefined,
       st: e.startMinutes,
@@ -221,6 +293,8 @@ export function decodeCrRoutineInput(raw: string): { routine: Routine; entries: 
     createdAt: Date.now(),
     selectedSections: parsed.sections?.length ? parsed.sections : sectionsDetected.slice(0, 1),
     sectionsDetected,
+    availableGroups: parsed.availableGroups,
+    selectedGroups: parsed.groups ?? [],
     isActive: true,
   };
   const entries: ClassEntry[] = parsed.entries.map((e, idx) => ({
@@ -233,6 +307,13 @@ export function decodeCrRoutineInput(raw: string): { routine: Routine; entries: 
     room: e.r ?? null,
     building: e.b ?? null,
     section: e.s ?? null,
+    groupTag: e.g ?? null,
+    isAmbiguous: Boolean(e.a),
+    creditHours: typeof e.cr === "number" ? e.cr : null,
+    isBiweekly: Boolean(e.bw),
+    hasAlternative: Boolean(e.ha),
+    alternativeLabel: e.al ?? null,
+    alternatives: Array.isArray(e.alts) ? e.alts : undefined,
     dayOfWeek: e.d ?? null,
     date: e.dt ?? null,
     startMinutes: e.st,
@@ -243,6 +324,142 @@ export function decodeCrRoutineInput(raw: string): { routine: Routine; entries: 
     confidence: 1,
   }));
   return { routine, entries };
+}
+
+export interface CourseLoadSummary {
+  key: string;
+  courseCode: string | null;
+  courseTitle: string;
+  creditHours: number | null;
+  weeklyHours: number;
+  sessionsPerWeek: number;
+  kind: "class" | "lab" | "exam";
+  isBiweekly: boolean;
+  hasAlternative: boolean;
+  alternativeLabel: string | null;
+}
+
+export interface AlternativeSlotSummary {
+  id: string;
+  dayOfWeek?: DayCode | null;
+  date?: string | null;
+  startMinutes: number;
+  endMinutes: number;
+  primaryCourse: string;
+  options: string[];
+  label: string | null;
+}
+
+export interface RoutineCreditAndAltAnalysis {
+  hasCreditData: boolean;
+  totalCreditHours: number | null;
+  totalWeeklyHours: number;
+  theoryCount: number;
+  labCount: number;
+  examCount: number;
+  biweeklyCount: number;
+  courses: CourseLoadSummary[];
+  alternatives: AlternativeSlotSummary[];
+}
+
+export function computeRoutineAnalysis(entries: ClassEntry[]): RoutineCreditAndAltAnalysis {
+  const courseMap = new Map<string, CourseLoadSummary>();
+  const alternatives: AlternativeSlotSummary[] = [];
+
+  let totalMinutes = 0;
+  let theoryCount = 0;
+  let labCount = 0;
+  let examCount = 0;
+  let biweeklyCount = 0;
+
+  for (const e of entries) {
+    if (!e.enabled) continue;
+    const durationMins = Math.max(0, e.endMinutes - e.startMinutes);
+    totalMinutes += durationMins;
+
+    if (e.kind === "lab") labCount++;
+    else if (e.kind === "exam") examCount++;
+    else theoryCount++;
+
+    if (e.isBiweekly) biweeklyCount++;
+
+    const normCode = (e.subjectCode ?? "").trim().toUpperCase().replace(/\s+/g, " ");
+    const normTitle = (e.subjectName ?? "").trim().toLowerCase();
+    const key = normCode ? `${normCode}|${e.kind}` : `${normTitle}|${e.kind}`;
+
+    const existing = courseMap.get(key);
+    const credit =
+      typeof e.creditHours === "number" && Number.isFinite(e.creditHours) && e.creditHours > 0
+        ? e.creditHours
+        : null;
+
+    if (existing) {
+      existing.sessionsPerWeek += 1;
+      existing.weeklyHours = Number((existing.weeklyHours + durationMins / 60).toFixed(2));
+      if (existing.creditHours === null && credit !== null) {
+        existing.creditHours = credit;
+      }
+      if (e.isBiweekly) existing.isBiweekly = true;
+      if (e.hasAlternative) {
+        existing.hasAlternative = true;
+        if (!existing.alternativeLabel && e.alternativeLabel) {
+          existing.alternativeLabel = e.alternativeLabel;
+        }
+      }
+    } else {
+      courseMap.set(key, {
+        key,
+        courseCode: e.subjectCode?.trim() || null,
+        courseTitle: e.subjectName || e.subjectCode || "Untitled",
+        creditHours: credit,
+        weeklyHours: Number((durationMins / 60).toFixed(2)),
+        sessionsPerWeek: 1,
+        kind: e.kind,
+        isBiweekly: Boolean(e.isBiweekly),
+        hasAlternative: Boolean(e.hasAlternative),
+        alternativeLabel: e.alternativeLabel ?? null,
+      });
+    }
+
+    if (e.hasAlternative || (e.alternatives && e.alternatives.length > 0)) {
+      alternatives.push({
+        id: e.id,
+        dayOfWeek: e.dayOfWeek,
+        date: e.date,
+        startMinutes: e.startMinutes,
+        endMinutes: e.endMinutes,
+        primaryCourse: e.subjectCode ? `${e.subjectCode} (${e.subjectName})` : e.subjectName,
+        options: e.alternatives ?? [],
+        label: e.alternativeLabel ?? null,
+      });
+    }
+  }
+
+  const courses = Array.from(courseMap.values()).map((c) => ({
+    ...c,
+    weeklyHours: Number(c.weeklyHours.toFixed(1)),
+  }));
+
+  const creditValues = courses
+    .map((c) => c.creditHours)
+    .filter((v): v is number => v !== null && Number.isFinite(v));
+
+  const hasCreditData = creditValues.length > 0;
+  const totalCreditHours = hasCreditData
+    ? Number(creditValues.reduce((acc, v) => acc + v, 0).toFixed(2))
+    : null;
+
+  return {
+    hasCreditData,
+    totalCreditHours,
+    totalWeeklyHours: Number((totalMinutes / 60).toFixed(1)),
+    theoryCount,
+    labCount,
+    examCount,
+    biweeklyCount,
+    courses,
+    alternatives,
+  };
 }
 
 class AlarmTonePlayer {

@@ -19,11 +19,25 @@ First decide the layout: days as rows and time slots as columns, or the reverse,
 A merged cell that spans several time slots (for example a 3-hour lab) is ONE entry: start of the first slot, end of the last slot.
 A cell usually holds a course name or code, a teacher (name or initials) and a room. Keep the original spelling and script. Do NOT translate Bangla to English or English to Bangla.
 Convert Bangla digits (০১২৩৪৫৬৭৮৯) to ASCII digits in times, dates and numbers.
-Days: শনি/শনিবার = SAT, রবি/রবিবার = SUN, সোম/সোমবার = MON, মঙ্গল/মঙ্গলবার = TUE, বুধ/বুধবার = WED, বৃহস্পতি/বৃহস্পতিবার/বৃহঃ = THU, শুক্র/শুক্রবার = FRI. English: Sat, Sun, Mon, Tue/Tues, Wed, Thu/Thur/Thurs, Fri.
+Day Code Expansion:
+- Convert university shorthand day codes into separate entries per day:
+  * "ST" -> ["SUN", "TUE"] (Sunday, Tuesday)
+  * "MW" -> ["MON", "WED"] (Monday, Wednesday)
+  * "RA" -> ["THU", "SAT"] (Thursday, Saturday)
+  * Single letters: S=SUN, M=MON, T=TUE, W=WED, R=THU, A=SAT, F=FRI.
+- Bangla days: শনি/শনিবার = SAT, রবি/রবিবার = SUN, সোম/সোমবার = MON, মঙ্গল/মঙ্গলবার = TUE, বুধ/বুধবার = WED, বৃহস্পতি/বৃহস্পতিবার/বৃহঃ = THU, শুক্র/শুক্রবার = FRI.
 Times: output 24-hour HH:mm. If AM/PM is missing, use Bangladeshi common sense: hours 7 to 11 are morning, 12 is noon, 1 to 6 are afternoon (PM). Classes almost never start before 07:00 or after 21:00. Accept formats like 9:00-10:30, 09.00–10.30, ৯:৩০, 9am.
 Period-numbered tables ("1st period", "২য় ঘণ্টা"): take the times from the header or legend and apply them to each period. If a period has no time anywhere, set the time to null and needsReview to true.
 Ignore breaks, tiffin or lunch, prayer, assembly, cells marked Free/Off/dash, headers, logos, signatures and notices, unless they are a real class or exam.
-If the sheet contains several sections, groups, batches, shifts or departments, output separate entries and fill the "section" field. Do NOT guess which one belongs to the user.
+Sections & Lab Sub-Groups:
+- Identify all sections (e.g., A, B) and lab sub-groups (e.g., A1, A2, B1, B2) present in the image and populate sectionsDetected and availableGroups.
+- Explicit Lab Groups: If a lab slot explicitly specifies a single group (e.g., "A1" or "B2"), set groupTag to that exact group and isAmbiguous to false.
+- Ambiguous / Shared Lab Groups: If two or more labs are scheduled at the exact same day and time slot for a combined group label (e.g., both say "B1/B2" or "A1/A2" without specifying which course belongs to which sub-group), extract both sessions separately, set groupTag to the combined string (e.g., "B1/B2"), and mark isAmbiguous to true on both.
+- Do NOT guess which section or group belongs to the user.
+Credit Hours, Bi-Weekly Labs & Alternatives (if present in the routine):
+- Credit Hours: If credit hours appear in a cell (e.g., "3.0 Cr", "1.5", "0.75") or a course summary/legend on the sheet, extract numeric creditHours per course and populate courseCredits. Never invent credits if none appear.
+- Bi-Weekly Labs: If creditHours is 0.75, or the routine mentions "Odd/Even week" or "Alternate week", set isBiweekly to true (otherwise false).
+- Alternatives / Electives: If a slot lists alternative courses (e.g., "CSE 4101 / CSE 4103", "OR", "Elective", "Optional") or alternative rooms, set hasAlternative to true, alternativeLabel, and alternatives[].
 Exam schedules: each exam has a date. Dates in Bangladesh are day/month/year (for example ১২/১২/২৬ means 12 December 2026). Bangla months: জানুয়ারি, ফেব্রুয়ারি, মার্চ, এপ্রিল, মে, জুন, জুলাই, আগস্ট, সেপ্টেম্বর, অক্টোবর, নভেম্বর, ডিসেম্বর. If the year is missing, choose the nearest upcoming date.
 NEVER INVENT anything. If something is unreadable or missing, use null, set needsReview to true and give a short reviewReason. A flagged answer is better than a confident wrong one.
 For every entry copy the exact text of its cell into sourceText so a human can verify it.
@@ -47,6 +61,29 @@ const RESPONSE_SCHEMA = {
       type: "ARRAY",
       items: { type: "STRING" },
     },
+    availableGroups: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          section: { type: "STRING" },
+          groups: { type: "ARRAY", items: { type: "STRING" } },
+        },
+        required: ["section", "groups"],
+      },
+    },
+    courseCredits: {
+      type: "ARRAY",
+      items: {
+        type: "OBJECT",
+        properties: {
+          courseCode: { type: "STRING", nullable: true },
+          courseTitle: { type: "STRING", nullable: true },
+          creditHours: { type: "NUMBER" },
+        },
+        required: ["creditHours"],
+      },
+    },
     warnings: {
       type: "ARRAY",
       items: { type: "STRING" },
@@ -57,11 +94,8 @@ const RESPONSE_SCHEMA = {
         type: "OBJECT",
         properties: {
           kind: { type: "STRING", enum: ["class", "lab", "exam"] },
-          dayOfWeek: {
-            type: "STRING",
-            enum: ["SAT", "SUN", "MON", "TUE", "WED", "THU", "FRI"],
-            nullable: true,
-          },
+          dayOfWeek: { type: "STRING", nullable: true },
+          daysOfWeek: { type: "ARRAY", items: { type: "STRING" } },
           date: { type: "STRING", nullable: true },
           startTime: { type: "STRING", nullable: true },
           endTime: { type: "STRING", nullable: true },
@@ -71,6 +105,13 @@ const RESPONSE_SCHEMA = {
           room: { type: "STRING", nullable: true },
           building: { type: "STRING", nullable: true },
           section: { type: "STRING", nullable: true },
+          groupTag: { type: "STRING", nullable: true },
+          isAmbiguous: { type: "BOOLEAN" },
+          creditHours: { type: "NUMBER", nullable: true },
+          isBiweekly: { type: "BOOLEAN" },
+          hasAlternative: { type: "BOOLEAN" },
+          alternativeLabel: { type: "STRING", nullable: true },
+          alternatives: { type: "ARRAY", items: { type: "STRING" } },
           periodNumber: { type: "INTEGER", nullable: true },
           confidence: { type: "NUMBER" },
           needsReview: { type: "BOOLEAN" },
@@ -147,6 +188,15 @@ async function callGeminiWithFallback(
         const waitMs = Math.min(4000, 600 * Math.pow(2, attempt));
         await new Promise((r) => setTimeout(r, waitMs));
         continue;
+      }
+
+      if (response.status === 503 || response.status === 500) {
+        lastErrorCode = "UPSTREAM_UNAVAILABLE";
+        if (attempt === 0) {
+          await new Promise((r) => setTimeout(r, 500));
+          continue;
+        }
+        break; // Try next fallback model
       }
 
       if (response.status === 404) {

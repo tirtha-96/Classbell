@@ -20,6 +20,8 @@ export interface Routine {
   createdAt: number;
   selectedSections: string[];
   sectionsDetected: string[];
+  availableGroups?: Record<string, string[]>;
+  selectedGroups?: string[];
   isActive: boolean;
   keptPhotoDataUrl?: string | null;
 }
@@ -34,6 +36,13 @@ export interface ClassEntry {
   room?: string | null;
   building?: string | null;
   section?: string | null;
+  groupTag?: string | null;
+  isAmbiguous?: boolean;
+  creditHours?: number | null;
+  isBiweekly?: boolean;
+  hasAlternative?: boolean;
+  alternativeLabel?: string | null;
+  alternatives?: string[];
   dayOfWeek?: DayCode | null;
   date?: string | null; // YYYY-MM-DD
   startMinutes: number;
@@ -58,6 +67,7 @@ export interface UserSettings {
   vacationModeEnabled: boolean;
   vacationUntilDate: string | null;
   theme: AppTheme;
+  timeZone?: string;
   examLeadTimeMinutes: number;
   examNightBeforeEnabled: boolean;
   onboardingCompleted: boolean;
@@ -77,6 +87,8 @@ export interface PendingReviewState {
   type: RoutineType;
   sectionsDetected: string[];
   selectedSections: string[];
+  availableGroups?: Record<string, string[]>;
+  selectedGroups?: string[];
   warnings: string[];
   entries: ClassEntry[];
   photoUrls: string[];

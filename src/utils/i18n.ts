@@ -61,6 +61,7 @@ export const STRINGS = {
     greetingMorning: "Good morning",
     greetingAfternoon: "Good afternoon",
     greetingEvening: "Good evening",
+    greetingNight: "Good night",
     nextClass: "Next class",
     addRoutine: "Add routine",
     todayTimeline: "Today's timeline",
@@ -134,6 +135,7 @@ export const STRINGS = {
     greetingMorning: "শুভ সকাল",
     greetingAfternoon: "শুভ অপরাহ্ণ",
     greetingEvening: "শুভ সন্ধ্যা",
+    greetingNight: "শুভ রাত্রি",
     nextClass: "পরবর্তী ক্লাস",
     addRoutine: "রুটিন যোগ করুন",
     todayTimeline: "আজকের ক্লাস তালিকা",
@@ -202,3 +204,61 @@ export const STRINGS = {
     },
   },
 };
+
+export function getGreetingAndTimeForTimeZone(
+  date: Date,
+  timeZoneSetting: string | undefined,
+  lang: AppLanguage,
+  banglaDigits: boolean
+): { greeting: string; formattedTime: string; timeZone: string } {
+  const detectedZone =
+    typeof Intl !== "undefined"
+      ? Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Dhaka"
+      : "Asia/Dhaka";
+  const timeZone =
+    !timeZoneSetting || timeZoneSetting === "auto" ? detectedZone : timeZoneSetting;
+
+  let hour = date.getHours();
+  let formattedTime = "";
+
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: false,
+    }).formatToParts(date);
+    const hourPart = parts.find((p) => p.type === "hour")?.value;
+    if (hourPart !== undefined) {
+      const parsed = Number(hourPart);
+      if (!Number.isNaN(parsed)) {
+        hour = parsed === 24 ? 0 : parsed;
+      }
+    }
+
+    const displayRaw = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hour: "numeric",
+      minute: "2-digit",
+      hour12: true,
+    }).format(date);
+    formattedTime = formatDigits(displayRaw, banglaDigits);
+  } catch {
+    hour = date.getHours();
+    formattedTime = formatMinutes12h(hour * 60 + date.getMinutes(), lang, banglaDigits);
+  }
+
+  const t = STRINGS[lang];
+  let greeting: string;
+  if (hour >= 5 && hour < 12) {
+    greeting = t.greetingMorning;
+  } else if (hour >= 12 && hour < 17) {
+    greeting = t.greetingAfternoon;
+  } else if (hour >= 17 && hour < 21) {
+    greeting = t.greetingEvening;
+  } else {
+    greeting = t.greetingNight;
+  }
+
+  return { greeting, formattedTime, timeZone };
+}

@@ -1,7 +1,10 @@
 import React, { useState } from "react";
 import {
   AlertTriangle,
+  BookOpen,
   Check,
+  ChevronDown,
+  ChevronUp,
   HelpCircle,
   Image as ImageIcon,
   Plus,
@@ -20,6 +23,7 @@ import type {
   Routine,
 } from "../types/classbell";
 import { DAY_LABELS, DAYS_ORDER, formatDigits, formatRange, STRINGS, SUBJECT_ACCENTS } from "../utils/i18n";
+import { computeRoutineAnalysis, matchesSectionAndGroup } from "../utils/routineEngine";
 
 interface ReviewViewProps {
   review: PendingReviewState;
@@ -46,12 +50,28 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
   const [editingEntry, setEditingEntry] = useState<ClassEntry | null>(null);
   const [isAddingNew, setIsAddingNew] = useState(false);
   const [showAmberConfirm, setShowAmberConfirm] = useState(false);
+  const [showBreakdown, setShowBreakdown] = useState(true);
 
-  const visibleEntries = review.entries.filter((e) => {
-    if (review.selectedSections.length === 0) return true;
-    if (!e.section) return true;
-    return review.selectedSections.includes(e.section);
-  });
+  const visibleEntries = review.entries.filter((e) =>
+    matchesSectionAndGroup(e, review.selectedSections, review.selectedGroups)
+  );
+
+  const analysis = computeRoutineAnalysis(visibleEntries);
+
+  const availableGroupsForSelected = (() => {
+    const map = review.availableGroups ?? {};
+    const targetSections =
+      review.selectedSections.length > 0
+        ? review.selectedSections
+        : Object.keys(map);
+    const out = new Set<string>();
+    for (const sec of targetSections) {
+      for (const g of map[sec] ?? []) {
+        if (!/[/,&+]/.test(g)) out.add(g);
+      }
+    }
+    return Array.from(out).sort();
+  })();
 
   const activeDaysCount =
     review.type === "exam"
@@ -65,7 +85,33 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
     const next = exists
       ? review.selectedSections.filter((s) => s !== sec)
       : [...review.selectedSections, sec];
-    onUpdateReview({ ...review, selectedSections: next });
+    onUpdateReview({ ...review, selectedSections: next, selectedGroups: [] });
+  };
+
+  const toggleGroup = (grp: string) => {
+    const current = review.selectedGroups ?? [];
+    const exists = current.includes(grp);
+    const next = exists ? current.filter((g) => g !== grp) : [...current, grp];
+    onUpdateReview({ ...review, selectedGroups: next });
+  };
+
+  const handleResolveAmbiguousKeep = (entryId: string) => {
+    const chosenGroup = review.selectedGroups?.[0];
+    onUpdateReview({
+      ...review,
+      entries: review.entries.map((e) =>
+        e.id === entryId
+          ? {
+              ...e,
+              isAmbiguous: false,
+              hasAlternative: false,
+              needsReview: false,
+              reviewReason: null,
+              groupTag: chosenGroup ?? e.groupTag,
+            }
+          : e
+      ),
+    });
   };
 
   const handleSaveEntry = (updated: ClassEntry, multiDays?: DayCode[]) => {
@@ -117,6 +163,8 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
         createdAt: Date.now(),
         selectedSections: review.selectedSections,
         sectionsDetected: review.sectionsDetected,
+        availableGroups: review.availableGroups,
+        selectedGroups: review.selectedGroups ?? [],
         isActive: true,
       },
       entries: visibleEntries.map((e) => ({ ...e, routineId: tempId })),
@@ -172,32 +220,204 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
           <div className={showPhoto && review.photoUrls[0] ? "lg:col-span-7 space-y-4" : "lg:col-span-12 space-y-4"}>
-            {/* Section Selector */}
-            {review.sectionsDetected.length > 1 && (
-              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-2.5">
-                <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  {t.whichSection}
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  {review.sectionsDetected.map((sec) => {
-                    const selected = review.selectedSections.includes(sec);
-                    return (
-                      <button
-                        key={sec}
-                        type="button"
-                        onClick={() => toggleSection(sec)}
-                        className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
-                          selected
-                            ? "bg-blue-600 text-white"
-                            : "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300"
-                        }`}
-                      >
-                        {selected ? "✓ " : ""}
-                        {sec}
-                      </button>
-                    );
-                  })}
+            {/* Section & Lab Sub-Group Selector */}
+            {(review.sectionsDetected.length > 1 || availableGroupsForSelected.length > 0) && (
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                {review.sectionsDetected.length > 1 && (
+                  <div className="space-y-2">
+                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      {t.whichSection}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {review.sectionsDetected.map((sec) => {
+                        const selected = review.selectedSections.includes(sec);
+                        return (
+                          <button
+                            key={sec}
+                            type="button"
+                            onClick={() => toggleSection(sec)}
+                            className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
+                              selected
+                                ? "bg-blue-600 text-white"
+                                : "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300"
+                            }`}
+                          >
+                            {selected ? "✓ " : ""}
+                            {sec}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {availableGroupsForSelected.length > 0 && (
+                  <div className="space-y-2 pt-2 border-t border-slate-200/70 dark:border-slate-800">
+                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      {language === "bn" ? "আপনার ল্যাব সাব-গ্রুপ কোনটি?" : "Your lab sub-group (optional)"}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {availableGroupsForSelected.map((grp) => {
+                        const selected = (review.selectedGroups ?? []).includes(grp);
+                        return (
+                          <button
+                            key={grp}
+                            type="button"
+                            onClick={() => toggleGroup(grp)}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
+                              selected
+                                ? "bg-emerald-600 text-white"
+                                : "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300"
+                            }`}
+                          >
+                            {selected ? "✓ " : ""}
+                            {grp}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Credit Hours & Alternatives Analysis Results */}
+            {visibleEntries.length > 0 && (
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <BookOpen className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
+                    <h3 className="text-xs font-bold text-slate-900 dark:text-white">
+                      {language === "bn"
+                        ? "ক্রেডিট ও বিকল্প বিশ্লেষণ"
+                        : "Credit hours & alternatives analysis"}
+                    </h3>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowBreakdown((v) => !v)}
+                    className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 inline-flex items-center gap-1"
+                  >
+                    <span>
+                      {showBreakdown
+                        ? language === "bn"
+                          ? "সংক্ষেপে দেখুন"
+                          : "Hide details"
+                        : language === "bn"
+                        ? "বিস্তারিত দেখুন"
+                        : "Course breakdown"}
+                    </span>
+                    {showBreakdown ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+                  </button>
                 </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+                  <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {language === "bn" ? "মোট ক্রেডিট" : "Credit hours"}
+                    </p>
+                    <p className="mt-0.5 text-sm font-extrabold text-slate-900 dark:text-white tabular-nums">
+                      {analysis.hasCreditData && analysis.totalCreditHours !== null
+                        ? `${formatDigits(analysis.totalCreditHours, banglaDigits)} Cr`
+                        : language === "bn"
+                        ? "ছবিতে নেই"
+                        : "Not in routine"}
+                    </p>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {language === "bn" ? "সাপ্তাহিক সময়" : "Weekly load"}
+                    </p>
+                    <p className="mt-0.5 text-sm font-extrabold text-slate-900 dark:text-white tabular-nums">
+                      {formatDigits(analysis.totalWeeklyHours, banglaDigits)}{" "}
+                      {language === "bn" ? "ঘণ্টা/সপ্তাহ" : "hrs/wk"}
+                    </p>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {language === "bn" ? "কোর্স ও ল্যাব" : "Sessions"}
+                    </p>
+                    <p className="mt-0.5 text-sm font-extrabold text-slate-900 dark:text-white tabular-nums">
+                      {formatDigits(analysis.theoryCount, banglaDigits)} Theory ·{" "}
+                      {formatDigits(analysis.labCount, banglaDigits)} Lab
+                    </p>
+                  </div>
+
+                  <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {language === "bn" ? "বিকল্প / ইলেকটিভ" : "Alternatives"}
+                    </p>
+                    <p className="mt-0.5 text-sm font-extrabold text-slate-900 dark:text-white tabular-nums">
+                      {analysis.alternatives.length > 0
+                        ? `${formatDigits(analysis.alternatives.length, banglaDigits)} ${
+                            language === "bn" ? "টি পাওয়া গেছে" : "detected"
+                          }`
+                        : language === "bn"
+                        ? "নেই"
+                        : "None found"}
+                    </p>
+                  </div>
+                </div>
+
+                {analysis.alternatives.length > 0 && (
+                  <div className="p-3 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 space-y-1.5">
+                    <p className="text-[11px] font-bold text-amber-900 dark:text-amber-200">
+                      {language === "bn"
+                        ? "বিকল্প কোর্স / সময়সূচি পাওয়া গেছে — আপনারটি রাখুন:"
+                        : "Alternatives detected in this routine — keep your option or drop the other:"}
+                    </p>
+                    <div className="space-y-1">
+                      {analysis.alternatives.map((alt) => (
+                        <p key={alt.id} className="text-[11px] text-amber-800 dark:text-amber-300 tabular-nums">
+                          {alt.dayOfWeek
+                            ? language === "bn"
+                              ? DAY_LABELS[alt.dayOfWeek].shortBn
+                              : DAY_LABELS[alt.dayOfWeek].shortEn
+                            : alt.date ?? ""}{" "}
+                          · {formatRange(alt.startMinutes, alt.endMinutes, language, banglaDigits)} ·{" "}
+                          <span className="font-semibold">{alt.primaryCourse}</span>
+                          {alt.options.length > 0 ? ` (Alt: ${alt.options.join(", ")})` : ""}
+                          {alt.label ? ` — ${alt.label}` : ""}
+                        </p>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {showBreakdown && analysis.courses.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
+                    {analysis.courses.map((course) => (
+                      <div
+                        key={course.key}
+                        className="px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-2 text-[11px]"
+                      >
+                        <div className="min-w-0">
+                          <p className="font-bold text-slate-900 dark:text-white truncate">
+                            {course.courseCode ? `${course.courseCode} · ${course.courseTitle}` : course.courseTitle}
+                          </p>
+                          <p className="text-slate-500 dark:text-slate-400 tabular-nums">
+                            {course.kind === "lab"
+                              ? "Lab"
+                              : course.kind === "exam"
+                              ? "Exam"
+                              : "Theory"}{" "}
+                            · {formatDigits(course.sessionsPerWeek, banglaDigits)}x/wk ·{" "}
+                            {formatDigits(course.weeklyHours, banglaDigits)} hrs
+                            {course.isBiweekly ? " · Bi-weekly" : ""}
+                            {course.hasAlternative ? ` · ${course.alternativeLabel || "Alt"}` : ""}
+                          </p>
+                        </div>
+                        <span className="font-extrabold text-blue-600 dark:text-blue-400 shrink-0 tabular-nums">
+                          {course.creditHours !== null
+                            ? `${formatDigits(course.creditHours, banglaDigits)} Cr`
+                            : "—"}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 
@@ -232,6 +452,8 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
                     entry={entry}
                     language={language}
                     banglaDigits={banglaDigits}
+                    onKeepAmbiguous={() => handleResolveAmbiguousKeep(entry.id)}
+                    onDropAmbiguous={() => handleDeleteEntry(entry.id)}
                     onClick={() => {
                       setIsAddingNew(false);
                       setEditingEntry(entry);
@@ -263,6 +485,8 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
                             entry={entry}
                             language={language}
                             banglaDigits={banglaDigits}
+                            onKeepAmbiguous={() => handleResolveAmbiguousKeep(entry.id)}
+                            onDropAmbiguous={() => handleDeleteEntry(entry.id)}
                             onClick={() => {
                               setIsAddingNew(false);
                               setEditingEntry(entry);
@@ -287,6 +511,8 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
                           entry={entry}
                           language={language}
                           banglaDigits={banglaDigits}
+                          onKeepAmbiguous={() => handleResolveAmbiguousKeep(entry.id)}
+                          onDropAmbiguous={() => handleDeleteEntry(entry.id)}
                           onClick={() => {
                             setIsAddingNew(false);
                             setEditingEntry(entry);
@@ -450,47 +676,80 @@ const ReviewCard: React.FC<{
   entry: ClassEntry;
   language: AppLanguage;
   banglaDigits: boolean;
+  onKeepAmbiguous?: () => void;
+  onDropAmbiguous?: () => void;
   onClick: () => void;
-}> = ({ entry, language, banglaDigits, onClick }) => {
+}> = ({ entry, language, banglaDigits, onKeepAmbiguous, onDropAmbiguous, onClick }) => {
   const accent = SUBJECT_ACCENTS[entry.colorSeed % SUBJECT_ACCENTS.length];
   return (
-    <button
-      type="button"
-      onClick={onClick}
+    <div
       className={`w-full text-left p-3 rounded-2xl border transition-colors ${
         entry.needsReview
           ? "bg-amber-50/90 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700"
           : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-blue-400"
       }`}
     >
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-1.5">
-            <span className={`w-2 h-2 rounded-full shrink-0 ${accent.bg}`} />
-            <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
-              {entry.subjectName || (language === "bn" ? "নামহীন ক্লাস" : "Untitled class")}
+      <button type="button" onClick={onClick} className="w-full text-left">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-1.5">
+              <span className={`w-2 h-2 rounded-full shrink-0 ${accent.bg}`} />
+              <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
+                {entry.subjectName || (language === "bn" ? "নামহীন ক্লাস" : "Untitled class")}
+              </p>
+              {entry.needsReview && (
+                <HelpCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+              )}
+            </div>
+            <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+              {formatRange(entry.startMinutes, entry.endMinutes, language, banglaDigits)}
+              {entry.section ? ` · Sec ${entry.section}` : ""}
+              {entry.groupTag ? ` · ${entry.groupTag}` : ""}
+              {typeof entry.creditHours === "number" && entry.creditHours > 0
+                ? ` · ${formatDigits(entry.creditHours, banglaDigits)} Cr`
+                : ""}
+              {entry.isBiweekly ? ` · ${language === "bn" ? "পাক্ষিক (Bi-weekly)" : "Bi-weekly"}` : ""}
+              {entry.date ? ` · ${entry.date}` : ""}
             </p>
-            {entry.needsReview && (
-              <HelpCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+            {(entry.hasAlternative || (entry.alternatives && entry.alternatives.length > 0)) && (
+              <p className="mt-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-300">
+                {entry.alternativeLabel || "Alternative"}
+                {entry.alternatives?.length ? `: ${entry.alternatives.join(", ")}` : ""}
+              </p>
+            )}
+            {entry.needsReview && entry.reviewReason && (
+              <p className="mt-1 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                {entry.reviewReason}
+              </p>
             )}
           </div>
-          <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
-            {formatRange(entry.startMinutes, entry.endMinutes, language, banglaDigits)}
-            {entry.date ? ` · ${entry.date}` : ""}
-          </p>
-          {entry.needsReview && entry.reviewReason && (
-            <p className="mt-1 text-[11px] font-medium text-amber-800 dark:text-amber-300">
-              {entry.reviewReason}
-            </p>
+          {entry.room && (
+            <span className="px-2 py-0.5 rounded-lg bg-slate-900 dark:bg-slate-800 text-white text-[11px] font-bold shrink-0 tabular-nums">
+              {formatDigits(entry.room, banglaDigits)}
+            </span>
           )}
         </div>
-        {entry.room && (
-          <span className="px-2 py-0.5 rounded-lg bg-slate-900 dark:bg-slate-800 text-white text-[11px] font-bold shrink-0 tabular-nums">
-            {formatDigits(entry.room, banglaDigits)}
-          </span>
-        )}
-      </div>
-    </button>
+      </button>
+
+      {(entry.isAmbiguous || entry.hasAlternative) && onKeepAmbiguous && onDropAmbiguous && (
+        <div className="mt-2 pt-2 border-t border-amber-200/80 dark:border-amber-800/60 flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onKeepAmbiguous}
+            className="flex-1 py-1.5 px-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-semibold"
+          >
+            {language === "bn" ? "এটি আমার কোর্স" : "Keep mine"}
+          </button>
+          <button
+            type="button"
+            onClick={onDropAmbiguous}
+            className="py-1.5 px-2.5 rounded-xl bg-white dark:bg-slate-800 border border-amber-300 dark:border-amber-700 text-slate-700 dark:text-slate-200 text-[11px] font-semibold"
+          >
+            {language === "bn" ? "বাদ দিন" : "Not mine"}
+          </button>
+        </div>
+      )}
+    </div>
   );
 };
 
@@ -594,7 +853,7 @@ export const ClassEditSheet: React.FC<ClassEditSheetProps> = ({
             </div>
           </div>
 
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-3 gap-2">
             <div>
               <label className="font-semibold text-slate-700 dark:text-slate-300">
                 {language === "bn" ? "শিক্ষক" : "Teacher"}
@@ -603,6 +862,20 @@ export const ClassEditSheet: React.FC<ClassEditSheetProps> = ({
                 type="text"
                 value={form.teacher ?? ""}
                 onChange={(e) => setForm({ ...form, teacher: e.target.value })}
+                className="mt-1 w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label className="font-semibold text-slate-700 dark:text-slate-300">
+                {language === "bn" ? "গ্রুপ" : "Lab group"}
+              </label>
+              <input
+                type="text"
+                value={form.groupTag ?? ""}
+                onChange={(e) =>
+                  setForm({ ...form, groupTag: e.target.value, isAmbiguous: false })
+                }
+                placeholder="B1 / B2"
                 className="mt-1 w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
               />
             </div>
@@ -621,6 +894,61 @@ export const ClassEditSheet: React.FC<ClassEditSheetProps> = ({
               </select>
             </div>
           </div>
+
+          <div className="grid grid-cols-2 gap-2">
+            <div>
+              <label className="font-semibold text-slate-700 dark:text-slate-300">
+                {language === "bn" ? "ক্রেডিট আওয়ার" : "Credit hours"}
+              </label>
+              <input
+                type="number"
+                step="0.25"
+                min="0"
+                max="12"
+                value={form.creditHours ?? ""}
+                onChange={(e) => {
+                  const val = e.target.value ? Number(e.target.value) : null;
+                  setForm({
+                    ...form,
+                    creditHours: val,
+                    isBiweekly: val !== null && Math.abs(val - 0.75) < 0.01 ? true : form.isBiweekly,
+                  });
+                }}
+                placeholder="3.0"
+                className="mt-1 w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
+              />
+            </div>
+            <div>
+              <label className="font-semibold text-slate-700 dark:text-slate-300">
+                {language === "bn" ? "বিকল্প নোট" : "Alternative note"}
+              </label>
+              <input
+                type="text"
+                value={form.alternativeLabel ?? ""}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    alternativeLabel: e.target.value || null,
+                    hasAlternative: Boolean(e.target.value.trim()),
+                  })
+                }
+                placeholder="Elective / Odd week"
+                className="mt-1 w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
+              />
+            </div>
+          </div>
+
+          <label className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer">
+            <span className="font-semibold text-slate-700 dark:text-slate-300">
+              {language === "bn" ? "পাক্ষিক / বিকল্প সপ্তাহ (Bi-weekly)" : "Alternating / Bi-weekly lab (0.75 Cr)"}
+            </span>
+            <input
+              type="checkbox"
+              checked={Boolean(form.isBiweekly)}
+              onChange={(e) => setForm({ ...form, isBiweekly: e.target.checked })}
+              className="w-4 h-4 accent-blue-600"
+            />
+          </label>
 
           {routineType === "exam" || form.kind === "exam" ? (
             <div>

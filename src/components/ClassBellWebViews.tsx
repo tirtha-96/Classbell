@@ -38,10 +38,16 @@ import {
   DAYS_ORDER,
   formatDigits,
   formatRange,
+  getGreetingAndTimeForTimeZone,
   STRINGS,
   SUBJECT_ACCENTS,
 } from "../utils/i18n";
-import { getNextClassOccurrence, jsDayToDayCode } from "../utils/routineEngine";
+import {
+  computeRoutineAnalysis,
+  getNextClassOccurrence,
+  jsDayToDayCode,
+  matchesSectionAndGroup,
+} from "../utils/routineEngine";
 import { ClassEditSheet, ReviewGridScreen } from "./ReviewAndEditView";
 
 interface ClassBellWebViewsProps {
@@ -219,12 +225,17 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
     return entries.filter((e) => {
       if (!e.enabled || !activeRoutineIds.has(e.routineId)) return false;
       const r = routineById.get(e.routineId);
-      if (r && r.selectedSections.length > 0 && e.section && !r.selectedSections.includes(e.section)) {
+      if (r && !matchesSectionAndGroup(e, r.selectedSections, r.selectedGroups)) {
         return false;
       }
       return true;
     });
   }, [entries, routines, activeRoutineIds]);
+
+  const activeAnalysis = useMemo(
+    () => computeRoutineAnalysis(visibleActiveEntries),
+    [visibleActiveEntries]
+  );
 
   const nextClass = useMemo(
     () => getNextClassOccurrence(routines, entries, skippedKeys, settings, now),
@@ -265,12 +276,10 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
     return formatDigits(raw, bnDigits);
   };
 
-  const greetingText = () => {
-    const hr = now.getHours();
-    if (hr < 12) return t.greetingMorning;
-    if (hr < 17) return t.greetingAfternoon;
-    return t.greetingEvening;
-  };
+  const timeStatus = useMemo(
+    () => getGreetingAndTimeForTimeZone(now, settings.timeZone, lang, bnDigits),
+    [now, settings.timeZone, lang, bnDigits]
+  );
 
   const oemGuide = OEM_GUIDES[settings.selectedOem];
 
@@ -316,8 +325,8 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 sm:p-10">
               <div className="lg:col-span-6 space-y-5">
                 <div className="space-y-2">
-                  <p className="text-xs font-semibold text-blue-600 dark:text-blue-400">
-                    {greetingText()} · {t.brand}
+                  <p className="text-xs font-semibold text-blue-600 dark:text-blue-400 tabular-nums">
+                    {timeStatus.greeting} · {timeStatus.formattedTime} · {timeStatus.timeZone}
                   </p>
                   <h1 className="text-2xl sm:text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white text-balance">
                     {t.emptyTitle}
@@ -385,8 +394,8 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                 {nextClass ? (
                   <div className="rounded-3xl bg-slate-900 dark:bg-slate-900 text-white p-6 sm:p-7 space-y-4 border border-slate-800 shadow-lg">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="text-xs font-semibold text-blue-300 uppercase tracking-wider">
-                        {greetingText()} · {t.nextClass}
+                      <span className="text-xs font-semibold text-blue-300 tabular-nums">
+                        {timeStatus.greeting} · {timeStatus.formattedTime} ({timeStatus.timeZone})
                       </span>
                       <span className="px-3 py-1 rounded-xl bg-blue-600/30 border border-blue-500/40 text-blue-200 text-sm font-mono font-bold tabular-nums">
                         {formatCountdown(nextClass.startDate)}
@@ -583,6 +592,11 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                             </div>
                             <p className="mt-1 text-xs text-slate-600 dark:text-slate-300 tabular-nums">
                               {formatRange(entry.startMinutes, entry.endMinutes, lang, bnDigits)}
+                              {entry.groupTag ? ` · ${entry.groupTag}` : ""}
+                              {typeof entry.creditHours === "number" && entry.creditHours > 0
+                                ? ` · ${formatDigits(entry.creditHours, bnDigits)} Cr`
+                                : ""}
+                              {entry.isBiweekly ? ` · ${lang === "bn" ? "পাক্ষিক" : "Bi-weekly"}` : ""}
                               {entry.teacher ? ` · ${entry.teacher}` : ""}
                             </p>
                           </button>
@@ -676,6 +690,68 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                     </button>
                   </div>
                 </div>
+
+                {/* Credit Hours & Weekly Load Card */}
+                {visibleActiveEntries.length > 0 && (
+                  <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                        {lang === "bn" ? "ক্রেডিট ও সাপ্তাহিক লোড" : "Routine analysis"}
+                      </h2>
+                      <span className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 tabular-nums">
+                        {formatDigits(activeAnalysis.totalWeeklyHours, bnDigits)}{" "}
+                        {lang === "bn" ? "ঘণ্টা/সপ্তাহ" : "hrs/wk"}
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-2 text-xs">
+                      <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {lang === "bn" ? "মোট ক্রেডিট" : "Total credits"}
+                        </p>
+                        <p className="font-extrabold text-slate-900 dark:text-white tabular-nums mt-0.5">
+                          {activeAnalysis.hasCreditData && activeAnalysis.totalCreditHours !== null
+                            ? `${formatDigits(activeAnalysis.totalCreditHours, bnDigits)} Cr`
+                            : lang === "bn"
+                            ? "উল্লেখ নেই"
+                            : "Not listed"}
+                        </p>
+                      </div>
+                      <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                          {lang === "bn" ? "বিকল্প" : "Alternatives"}
+                        </p>
+                        <p className="font-extrabold text-slate-900 dark:text-white tabular-nums mt-0.5">
+                          {activeAnalysis.alternatives.length > 0
+                            ? `${formatDigits(activeAnalysis.alternatives.length, bnDigits)} ${
+                                lang === "bn" ? "টি" : "noted"
+                              }`
+                            : lang === "bn"
+                            ? "নেই"
+                            : "None"}
+                        </p>
+                      </div>
+                    </div>
+
+                    {activeAnalysis.courses.length > 0 && (
+                      <div className="space-y-1.5 pt-1 border-t border-slate-100 dark:border-slate-800">
+                        {activeAnalysis.courses.slice(0, 5).map((course) => (
+                          <div key={course.key} className="flex items-center justify-between gap-2 text-[11px]">
+                            <span className="text-slate-700 dark:text-slate-300 truncate">
+                              {course.courseCode ? `${course.courseCode} · ` : ""}
+                              {course.courseTitle}
+                            </span>
+                            <span className="text-slate-500 dark:text-slate-400 shrink-0 tabular-nums">
+                              {course.creditHours !== null
+                                ? `${formatDigits(course.creditHours, bnDigits)} Cr`
+                                : `${formatDigits(course.weeklyHours, bnDigits)}h`}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -793,7 +869,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
             <label className="block rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 cursor-pointer hover:border-blue-500 transition-colors">
               <input
                 type="file"
-                accept="image/*"
+                accept="image/*,application/pdf"
                 multiple
                 className="hidden"
                 onChange={(e) => {
@@ -810,10 +886,10 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                 <ImagePlus className="w-6 h-6 text-blue-600 shrink-0" />
                 <div>
                   <p className="text-sm font-bold text-slate-900 dark:text-white">
-                    {lang === "bn" ? "গ্যালারি থেকে ১–৪টি ছবি দিন" : "Pick 1 to 4 photos"}
+                    {lang === "bn" ? "গ্যালারি থেকে ১–৪টি ছবি বা PDF দিন" : "Pick 1 to 4 photos or PDF"}
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    {lang === "bn" ? "মেসেঞ্জার/ফেসবুক স্ক্রিনশট" : "Messenger, Facebook, or saved screenshots"}
+                    {lang === "bn" ? "মেসেঞ্জার/ফেসবুক স্ক্রিনশট বা PDF" : "Messenger, Facebook screenshots, or PDF"}
                   </p>
                 </div>
               </div>
@@ -1017,6 +1093,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
               ) : (
                 routines.map((r) => {
                   const rEntries = entries.filter((e) => e.routineId === r.id);
+                  const rAnalysis = computeRoutineAnalysis(rEntries);
                   return (
                     <div
                       key={r.id}
@@ -1067,6 +1144,17 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                               : "Weekly routine"}{" "}
                             · {formatDigits(rEntries.length, bnDigits)}{" "}
                             {lang === "bn" ? "টি এন্ট্রি" : "entries"}
+                            {" · "}
+                            {formatDigits(rAnalysis.totalWeeklyHours, bnDigits)}{" "}
+                            {lang === "bn" ? "ঘণ্টা/সপ্তাহ" : "hrs/wk"}
+                            {rAnalysis.hasCreditData && rAnalysis.totalCreditHours !== null
+                              ? ` · ${formatDigits(rAnalysis.totalCreditHours, bnDigits)} Cr`
+                              : ""}
+                            {rAnalysis.alternatives.length > 0
+                              ? ` · ${formatDigits(rAnalysis.alternatives.length, bnDigits)} ${
+                                  lang === "bn" ? "বিকল্প" : "alt"
+                                }`
+                              : ""}
                           </p>
                         </div>
 
@@ -1082,6 +1170,29 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                           {r.isActive ? (lang === "bn" ? "সক্রিয়" : "Active") : lang === "bn" ? "বন্ধ" : "Paused"}
                         </button>
                       </div>
+
+                      {(rAnalysis.hasCreditData || rAnalysis.alternatives.length > 0) && (
+                        <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5 text-[11px]">
+                          <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-700 dark:text-slate-300">
+                            {rAnalysis.courses
+                              .filter((c) => c.creditHours !== null)
+                              .map((c) => (
+                                <span key={c.key} className="tabular-nums">
+                                  <span className="font-semibold">{c.courseCode || c.courseTitle}</span>:{" "}
+                                  {formatDigits(c.creditHours ?? 0, bnDigits)} Cr
+                                </span>
+                              ))}
+                          </div>
+                          {rAnalysis.alternatives.length > 0 && (
+                            <p className="text-amber-700 dark:text-amber-300 font-medium">
+                              {lang === "bn" ? "বিকল্প:" : "Alternatives:"}{" "}
+                              {rAnalysis.alternatives
+                                .map((a) => `${a.primaryCourse}${a.options.length ? ` / ${a.options.join(", ")}` : ""}`)
+                                .join(" · ")}
+                            </p>
+                          )}
+                        </div>
+                      )}
 
                       <div className="flex items-center gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
                         <button
@@ -1353,6 +1464,28 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                 {settings.theme === "dark" ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
                 {settings.theme === "dark" ? "Dark" : "Light"}
               </button>
+            </div>
+
+            <div className="p-4 flex items-center justify-between gap-2">
+              <span className="font-bold text-slate-900 dark:text-white">
+                {lang === "bn" ? "টাইমজোন (Timezone)" : "Timezone"}
+              </span>
+              <select
+                value={settings.timeZone ?? "auto"}
+                onChange={(e) => onUpdateSettings({ timeZone: e.target.value })}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-semibold"
+              >
+                <option value="auto">
+                  {lang === "bn" ? "অটো (ডিভাইস অনুযায়ী)" : "Auto (Device timezone)"}
+                </option>
+                <option value="Asia/Dhaka">Asia/Dhaka (BST)</option>
+                <option value="Asia/Kolkata">Asia/Kolkata (IST)</option>
+                <option value="Asia/Dubai">Asia/Dubai (GST)</option>
+                <option value="Europe/London">Europe/London</option>
+                <option value="America/New_York">America/New_York</option>
+                <option value="America/Los_Angeles">America/Los_Angeles</option>
+                <option value="UTC">UTC</option>
+              </select>
             </div>
 
             <div className="p-4 flex items-center justify-between gap-2">

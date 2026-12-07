@@ -18,6 +18,7 @@ import type {
 import { STRINGS } from "./utils/i18n";
 import {
   decodeCrRoutineInput,
+  matchesSectionAndGroup,
   preprocessImageFile,
 } from "./utils/routineEngine";
 
@@ -38,6 +39,7 @@ const DEFAULT_SETTINGS: UserSettings = {
   vacationModeEnabled: false,
   vacationUntilDate: null,
   theme: "light",
+  timeZone: "auto",
   examLeadTimeMinutes: 60,
   examNightBeforeEnabled: false,
   onboardingCompleted: true,
@@ -117,16 +119,37 @@ export default function App() {
   }, [settings.theme]);
 
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.routines, JSON.stringify(routines));
+    try {
+      localStorage.setItem(STORAGE_KEYS.routines, JSON.stringify(routines));
+    } catch {
+      try {
+        const stripped = routines.map((r) => ({ ...r, keptPhotoDataUrl: null }));
+        localStorage.setItem(STORAGE_KEYS.routines, JSON.stringify(stripped));
+      } catch {
+        // Ignore if storage is disabled
+      }
+    }
   }, [routines]);
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.entries, JSON.stringify(entries));
+    try {
+      localStorage.setItem(STORAGE_KEYS.entries, JSON.stringify(entries));
+    } catch {
+      // Ignore storage quota errors
+    }
   }, [entries]);
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.skipped, JSON.stringify(skippedList));
+    try {
+      localStorage.setItem(STORAGE_KEYS.skipped, JSON.stringify(skippedList));
+    } catch {
+      // Ignore storage quota errors
+    }
   }, [skippedList]);
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(settings));
+    try {
+      localStorage.setItem(STORAGE_KEYS.settings, JSON.stringify(settings));
+    } catch {
+      // Ignore storage quota errors
+    }
   }, [settings]);
 
   useEffect(() => {
@@ -169,11 +192,15 @@ export default function App() {
     const stepTimer1 = window.setTimeout(() => setAnalyzingStep(1), 700);
     const stepTimer2 = window.setTimeout(() => setAnalyzingStep(2), 1600);
 
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 75_000);
+
     try {
       const today = new Date().toISOString().slice(0, 10);
       const res = await fetch("/api/analyze-routine", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
         body: JSON.stringify({
           images: preparedImages,
           routineTypeHint: typeHint,
@@ -182,14 +209,27 @@ export default function App() {
         }),
       });
 
+      window.clearTimeout(timeoutId);
       window.clearTimeout(stepTimer1);
       window.clearTimeout(stepTimer2);
 
-      const data = await res.json();
+      const rawBody = await res.text();
+      let data: Record<string, unknown> = {};
+      try {
+        data = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+      } catch {
+        data = {};
+      }
+
       if (!res.ok || data.fallbackRecommended) {
+        const msg = typeof data.message === "string" ? data.message : "";
         setAnalysisError(
-          data.message ||
-            (settings.language === "bn"
+          msg ||
+            (res.status === 413
+              ? settings.language === "bn"
+                ? "ছবির সাইজ অনেক বড়। অনুগ্রহ করে ছোট ছবি বা স্ক্রিনশট দিন।"
+                : "Image file is too large. Please try a screenshot or smaller photo."
+              : settings.language === "bn"
               ? "সার্ভার এই মুহূর্তে ব্যস্ত আছে। আবার চেষ্টা করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
               : "Routine reader is temporarily busy. Please try again or enter classes manually.")
         );
@@ -216,15 +256,26 @@ export default function App() {
           room?: string | null;
           building?: string | null;
           section?: string | null;
+          groupTag?: string | null;
+          isAmbiguous?: boolean;
+          creditHours?: number | null;
+          isBiweekly?: boolean;
+          hasAlternative?: boolean;
+          alternativeLabel?: string | null;
+          alternatives?: string[];
           confidence: number;
           needsReview: boolean;
           reviewReason?: string | null;
           sourceText?: string | null;
         }>;
+        availableSections?: string[];
+        availableGroups?: Record<string, string[]>;
         isPhotoUnclear: boolean;
       };
 
-      const sections = extracted.sectionsDetected ?? [];
+      const sections = report.availableSections?.length
+        ? report.availableSections
+        : extracted.sectionsDetected ?? [];
       const mappedEntries: ClassEntry[] = report.entries.map((e, idx) => ({
         id: `ai-${Date.now()}-${idx}`,
         routineId: "pending",
@@ -235,6 +286,13 @@ export default function App() {
         room: e.room ?? null,
         building: e.building ?? null,
         section: e.section ?? null,
+        groupTag: e.groupTag ?? null,
+        isAmbiguous: Boolean(e.isAmbiguous),
+        creditHours: typeof e.creditHours === "number" ? e.creditHours : null,
+        isBiweekly: Boolean(e.isBiweekly),
+        hasAlternative: Boolean(e.hasAlternative),
+        alternativeLabel: e.alternativeLabel ?? null,
+        alternatives: Array.isArray(e.alternatives) ? e.alternatives : undefined,
         dayOfWeek: e.dayOfWeek ?? null,
         date: e.date ?? null,
         startMinutes: e.startMinutes,
@@ -256,21 +314,26 @@ export default function App() {
         type: extracted.documentType === "exam_schedule" ? "exam" : "weekly",
         sectionsDetected: sections,
         selectedSections: sections.length === 1 ? [sections[0]] : [],
+        availableGroups: report.availableGroups,
+        selectedGroups: [],
         warnings: extracted.warnings ?? [],
         entries: mappedEntries,
-        photoUrls: keepPhoto ? photoUrls : [],
+        photoUrls: keepPhoto
+          ? photoUrls.filter((u) => !u.startsWith("data:application/pdf"))
+          : [],
         isPhotoUnclear: report.isPhotoUnclear,
-        modelUsed: data.modelUsed,
+        modelUsed: typeof data.modelUsed === "string" ? data.modelUsed : undefined,
       });
 
       setScreen(report.isPhotoUnclear ? "photo_unclear" : "review");
     } catch {
+      window.clearTimeout(timeoutId);
       window.clearTimeout(stepTimer1);
       window.clearTimeout(stepTimer2);
       setAnalysisError(
         settings.language === "bn"
-          ? "নেটওয়ার্ক সংযোগ পাওয়া যায়নি। আবার চেষ্টা করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
-          : "Could not reach the routine reader. Check your connection and try again, or enter classes manually."
+          ? "রুটিন পড়তে সময় বেশি লাগছে বা সংযোগ বিচ্ছিন্ন হয়েছে। আবার চেষ্টা করুন।"
+          : "Routine analysis timed out or lost connection. Tap Try again or enter classes manually."
       );
       setScreen("add");
     }
@@ -319,10 +382,9 @@ export default function App() {
     if (!pendingReview) return;
     const routineId = `routine-${Date.now().toString(36)}`;
     const filteredEntries = pendingReview.entries
-      .filter((e) => {
-        if (pendingReview.selectedSections.length === 0 || !e.section) return true;
-        return pendingReview.selectedSections.includes(e.section);
-      })
+      .filter((e) =>
+        matchesSectionAndGroup(e, pendingReview.selectedSections, pendingReview.selectedGroups)
+      )
       .map((e) => ({ ...e, routineId }));
 
     const newRoutine: Routine = {
@@ -332,6 +394,8 @@ export default function App() {
       createdAt: Date.now(),
       selectedSections: pendingReview.selectedSections,
       sectionsDetected: pendingReview.sectionsDetected,
+      availableGroups: pendingReview.availableGroups,
+      selectedGroups: pendingReview.selectedGroups ?? [],
       isActive: true,
       keptPhotoDataUrl: pendingReview.photoUrls[0] ?? null,
     };
