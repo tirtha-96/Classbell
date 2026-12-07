@@ -6,12 +6,6 @@ import {
   FullScreenClassAlert,
   HeadsUpNotificationCard,
 } from "./components/NotificationAndAlertOverlay";
-import {
-  ASSETS,
-  createBanglaSchoolSample,
-  createExamSample,
-  createUniversitySample,
-} from "./data/samples";
 import type {
   ClassEntry,
   DayCode,
@@ -25,7 +19,6 @@ import { STRINGS } from "./utils/i18n";
 import {
   decodeCrRoutineInput,
   preprocessImageFile,
-  urlToPreprocessedImage,
 } from "./utils/routineEngine";
 
 const STORAGE_KEYS = {
@@ -110,6 +103,7 @@ export default function App() {
 
   const [popupEntry, setPopupEntry] = useState<ClassEntry | null>(null);
   const [alarmEntry, setAlarmEntry] = useState<ClassEntry | null>(null);
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [crModal, setCrModal] = useState<{
     mode: "share" | "import";
     routine?: Routine;
@@ -161,23 +155,6 @@ export default function App() {
     setSettings((prev) => ({ ...prev, ...patch }));
   };
 
-  const loadSampleRoutine = (idx: 0 | 1 | 2) => {
-    const sample =
-      idx === 0
-        ? createUniversitySample()
-        : idx === 1
-        ? createBanglaSchoolSample()
-        : createExamSample();
-    setRoutines((prev) => [sample.routine, ...prev]);
-    setEntries((prev) => [...sample.entries, ...prev]);
-    setScreen("home");
-    showToast(
-      settings.language === "bn"
-        ? `লোড হয়েছে: ${sample.routine.title}`
-        : `Loaded: ${sample.routine.title}`
-    );
-  };
-
   const runGeminiExtraction = async (
     preparedImages: Array<{ mimeType: string; base64: string }>,
     photoUrls: string[],
@@ -185,6 +162,7 @@ export default function App() {
     keepPhoto: boolean
   ) => {
     setLastAnalysisImages({ images: preparedImages, photoUrls, typeHint, keepPhoto });
+    setAnalysisError(null);
     setScreen("analyzing");
     setAnalyzingStep(0);
 
@@ -209,20 +187,13 @@ export default function App() {
 
       const data = await res.json();
       if (!res.ok || data.fallbackRecommended) {
-        setPendingReview({
-          title: "Manual / Offline Routine",
-          type: typeHint === "exam" ? "exam" : "weekly",
-          sectionsDetected: [],
-          selectedSections: [],
-          warnings: [data.message || "AI service unavailable right now."],
-          entries: [],
-          photoUrls: keepPhoto ? photoUrls : [],
-          isPhotoUnclear: true,
-          usedFallbackNotice:
-            data.message ||
-            "Online AI extraction is currently unavailable. You can retry, enter classes manually, or load a sample routine.",
-        });
-        setScreen("photo_unclear");
+        setAnalysisError(
+          data.message ||
+            (settings.language === "bn"
+              ? "সার্ভার এই মুহূর্তে ব্যস্ত আছে। আবার চেষ্টা করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
+              : "Routine reader is temporarily busy. Please try again or enter classes manually.")
+        );
+        setScreen("add");
         return;
       }
 
@@ -296,19 +267,12 @@ export default function App() {
     } catch {
       window.clearTimeout(stepTimer1);
       window.clearTimeout(stepTimer2);
-      setPendingReview({
-        title: "Routine Review",
-        type: typeHint === "exam" ? "exam" : "weekly",
-        sectionsDetected: [],
-        selectedSections: [],
-        warnings: [],
-        entries: [],
-        photoUrls: keepPhoto ? photoUrls : [],
-        isPhotoUnclear: true,
-        usedFallbackNotice:
-          "Could not reach the network. Add classes manually or import a classmate's CR routine offline.",
-      });
-      setScreen("photo_unclear");
+      setAnalysisError(
+        settings.language === "bn"
+          ? "নেটওয়ার্ক সংযোগ পাওয়া যায়নি। আবার চেষ্টা করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
+          : "Could not reach the routine reader. Check your connection and try again, or enter classes manually."
+      );
+      setScreen("add");
     }
   };
 
@@ -317,26 +281,38 @@ export default function App() {
     typeHint: "auto" | RoutineType,
     keepPhoto: boolean
   ) => {
-    const processed = await Promise.all(files.slice(0, 4).map((f) => preprocessImageFile(f)));
-    await runGeminiExtraction(
-      processed.map((p) => ({ mimeType: p.mimeType, base64: p.base64 })),
-      processed.map((p) => p.dataUrl),
-      typeHint,
-      keepPhoto
-    );
+    try {
+      setAnalysisError(null);
+      const processed = await Promise.all(files.slice(0, 4).map((f) => preprocessImageFile(f)));
+      await runGeminiExtraction(
+        processed.map((p) => ({ mimeType: p.mimeType, base64: p.base64 })),
+        processed.map((p) => p.dataUrl),
+        typeHint,
+        keepPhoto
+      );
+    } catch {
+      setAnalysisError(
+        settings.language === "bn"
+          ? "ছবিটি প্রসেস করা যায়নি। অনুগ্রহ করে JPG বা PNG ছবি দিন।"
+          : "Could not read that image file. Please try another JPG or PNG photo."
+      );
+      setScreen("add");
+    }
   };
 
-  const handleAnalyzeSamplePhoto = async (
-    typeHint: "auto" | RoutineType,
-    keepPhoto: boolean
-  ) => {
-    const processed = await urlToPreprocessedImage(ASSETS.samplePhoto);
-    await runGeminiExtraction(
-      [{ mimeType: processed.mimeType, base64: processed.base64 }],
-      [processed.dataUrl],
-      typeHint,
-      keepPhoto
-    );
+  const handleStartManualRoutine = (typeHint: "auto" | RoutineType) => {
+    setAnalysisError(null);
+    setPendingReview({
+      title: typeHint === "exam" ? "My Exam Schedule" : "My Class Routine",
+      type: typeHint === "exam" ? "exam" : "weekly",
+      sectionsDetected: [],
+      selectedSections: [],
+      warnings: [],
+      entries: [],
+      photoUrls: [],
+      isPhotoUnclear: false,
+    });
+    setScreen("review");
   };
 
   const handleConfirmReview = () => {
@@ -507,9 +483,10 @@ export default function App() {
           skippedKeys={skippedKeys}
           settings={settings}
           onUpdateSettings={updateSettings}
-          onLoadSample={loadSampleRoutine}
           onAnalyzeFiles={handleAnalyzeFiles}
-          onAnalyzeSamplePhoto={handleAnalyzeSamplePhoto}
+          onStartManualRoutine={handleStartManualRoutine}
+          analysisError={analysisError}
+          onClearAnalysisError={() => setAnalysisError(null)}
           analyzingStep={analyzingStep}
           pendingReview={pendingReview}
           onUpdatePendingReview={setPendingReview}

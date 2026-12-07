@@ -16,7 +16,6 @@ import {
   RefreshCw,
   Share2,
   Smartphone,
-  Sparkles,
   Sun,
   Trash2,
   Upload,
@@ -53,9 +52,10 @@ interface ClassBellWebViewsProps {
   skippedKeys: Set<string>;
   settings: UserSettings;
   onUpdateSettings: (patch: Partial<UserSettings>) => void;
-  onLoadSample: (idx: 0 | 1 | 2) => void;
   onAnalyzeFiles: (files: File[], typeHint: "auto" | RoutineType, keepPhoto: boolean) => void;
-  onAnalyzeSamplePhoto: (typeHint: "auto" | RoutineType, keepPhoto: boolean) => void;
+  onStartManualRoutine: (typeHint: "auto" | RoutineType) => void;
+  analysisError: string | null;
+  onClearAnalysisError: () => void;
   analyzingStep: number;
   pendingReview: PendingReviewState | null;
   onUpdatePendingReview: (next: PendingReviewState) => void;
@@ -83,9 +83,10 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
   skippedKeys,
   settings,
   onUpdateSettings,
-  onLoadSample,
   onAnalyzeFiles,
-  onAnalyzeSamplePhoto,
+  onStartManualRoutine,
+  analysisError,
+  onClearAnalysisError,
   analyzingStep,
   pendingReview,
   onUpdatePendingReview,
@@ -352,35 +353,6 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                     <Download className="w-4 h-4 text-blue-600" />
                     {t.downloadApkBtn}
                   </button>
-                </div>
-
-                <div className="pt-4 border-t border-slate-100 dark:border-slate-800 space-y-2.5">
-                  <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-                    {lang === "bn" ? "অথবা নমুনা রুটিন দিয়ে শুরু করুন:" : "Or start instantly with a sample routine:"}
-                  </p>
-                  <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onLoadSample(0)}
-                      className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-500 text-xs font-semibold transition-colors"
-                    >
-                      AUST CSE (EN)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onLoadSample(1)}
-                      className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-500 text-xs font-semibold transition-colors"
-                    >
-                      বাংলা স্কুল রুটিন
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onLoadSample(2)}
-                      className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-500 text-xs font-semibold transition-colors"
-                    >
-                      Exam Schedule
-                    </button>
-                  </div>
                 </div>
               </div>
 
@@ -704,35 +676,6 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                     </button>
                   </div>
                 </div>
-
-                <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-                  <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-                    {lang === "bn" ? "নমুনা রুটিন লোড করুন" : "Sample routines"}
-                  </h2>
-                  <div className="space-y-2">
-                    <button
-                      type="button"
-                      onClick={() => onLoadSample(0)}
-                      className="w-full py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-500 text-left text-xs font-semibold"
-                    >
-                      AUST CSE Weekly (EN)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onLoadSample(1)}
-                      className="w-full py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-500 text-left text-xs font-semibold"
-                    >
-                      দশম শ্রেণি — বাংলা স্কুল রুটিন
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onLoadSample(2)}
-                      className="w-full py-2 px-3 rounded-xl border border-slate-200 dark:border-slate-700 hover:border-blue-500 text-left text-xs font-semibold"
-                    >
-                      Mid-Semester Exam Schedule
-                    </button>
-                  </div>
-                </div>
               </div>
             </div>
           )}
@@ -752,12 +695,42 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
             </div>
             <button
               type="button"
-              onClick={() => onNavigate("home")}
+              onClick={() => {
+                onClearAnalysisError();
+                onNavigate("home");
+              }}
               className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold"
             >
               {t.cancelBtn}
             </button>
           </div>
+
+          {analysisError && (
+            <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 space-y-3">
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                <p className="text-xs sm:text-sm font-semibold text-rose-900 dark:text-rose-200 leading-relaxed">
+                  {analysisError}
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={onRetryAnalysis}
+                  className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+                >
+                  {t.tryAgainBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onStartManualRoutine(routineTypeHint)}
+                  className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                >
+                  {lang === "bn" ? "ম্যানুয়ালি ক্লাস যোগ করুন" : "Enter classes manually"}
+                </button>
+              </div>
+            </div>
+          )}
 
           <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
             <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
@@ -796,6 +769,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                 className="hidden"
                 onChange={(e) => {
                   const files = Array.from(e.target.files ?? []).slice(0, 4);
+                  e.target.value = "";
                   if (files.length > 0) {
                     requestWithPrivacyConsent(() =>
                       onAnalyzeFiles(files, routineTypeHint, keepPhotoLocally)
@@ -824,6 +798,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                 className="hidden"
                 onChange={(e) => {
                   const files = Array.from(e.target.files ?? []).slice(0, 4);
+                  e.target.value = "";
                   if (files.length > 0) {
                     requestWithPrivacyConsent(() =>
                       onAnalyzeFiles(files, routineTypeHint, keepPhotoLocally)
@@ -838,7 +813,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                     {lang === "bn" ? "গ্যালারি থেকে ১–৪টি ছবি দিন" : "Pick 1 to 4 photos"}
                   </p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    {lang === "bn" ? "মেসেঞ্জার/ফেসবুক স্ক্রিনশট" : "Messenger, Facebook, or PDF pages"}
+                    {lang === "bn" ? "মেসেঞ্জার/ফেসবুক স্ক্রিনশট" : "Messenger, Facebook, or saved screenshots"}
                   </p>
                 </div>
               </div>
@@ -862,52 +837,21 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
 
             <button
               type="button"
-              onClick={() =>
-                requestWithPrivacyConsent(() =>
-                  onAnalyzeSamplePhoto(routineTypeHint, keepPhotoLocally)
-                )
-              }
+              onClick={() => onStartManualRoutine(routineTypeHint)}
               className="text-left rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 hover:border-blue-500 transition-colors flex items-center gap-3.5"
             >
-              <Sparkles className="w-6 h-6 text-blue-600 shrink-0" />
+              <Plus className="w-6 h-6 text-blue-600 shrink-0" />
               <div>
                 <p className="text-sm font-bold text-slate-900 dark:text-white">
-                  {lang === "bn" ? "নমুনা ছবি দিয়ে পরীক্ষা করুন" : "Try sample university photo"}
+                  {lang === "bn" ? "ম্যানুয়ালি রুটিন তৈরি করুন" : "Enter classes manually"}
                 </p>
                 <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  {lang === "bn" ? "রুটিন ছবি রিডিং পরীক্ষা করুন" : "Read built-in printed routine photo"}
+                  {lang === "bn"
+                    ? "ছবি ছাড়াই নিজে ক্লাস ও সময় যোগ করুন"
+                    : "Build your schedule without uploading a photo"}
                 </p>
               </div>
             </button>
-          </div>
-
-          <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-            <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
-              {lang === "bn" ? "অথবা নমুনা রুটিন লোড করুন" : "Or load a sample routine directly"}
-            </p>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-              <button
-                type="button"
-                onClick={() => onLoadSample(0)}
-                className="py-2.5 px-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-left text-xs font-semibold hover:border-blue-400"
-              >
-                AUST CSE (EN)
-              </button>
-              <button
-                type="button"
-                onClick={() => onLoadSample(1)}
-                className="py-2.5 px-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-left text-xs font-semibold hover:border-blue-400"
-              >
-                বাংলা স্কুল রুটিন
-              </button>
-              <button
-                type="button"
-                onClick={() => onLoadSample(2)}
-                className="py-2.5 px-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-left text-xs font-semibold hover:border-blue-400"
-              >
-                Exam Schedule
-              </button>
-            </div>
           </div>
         </div>
       )}
@@ -964,8 +908,8 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {pendingReview?.usedFallbackNotice ||
                 (lang === "bn"
-                  ? "২৫%-এর বেশি ঘর অস্পষ্ট অথবা কোনো টেবিল পাওয়া যায়নি।"
-                  : "More than 25% of cells need checking or no timetable was found.")}
+                  ? "ছবিতে কোনো স্পষ্ট ক্লাস রুটিন বা সময়সূচি পাওয়া যায়নি।"
+                  : "No clear timetable cells or class times could be read from this image.")}
             </p>
           </div>
           <ul className="space-y-2 text-xs text-slate-700 dark:text-slate-200">
@@ -991,13 +935,21 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
             >
               {t.tryAgainBtn}
             </button>
-            {pendingReview && pendingReview.entries.length > 0 && (
+            {pendingReview && pendingReview.entries.length > 0 ? (
               <button
                 type="button"
                 onClick={() => onNavigate("review")}
                 className="h-11 px-4 rounded-2xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300"
               >
                 {t.continueAnywayBtn}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => onStartManualRoutine(routineTypeHint)}
+                className="h-11 px-4 rounded-2xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-slate-600 dark:text-slate-300"
+              >
+                {lang === "bn" ? "ম্যানুয়ালি যোগ করুন" : "Enter manually"}
               </button>
             )}
           </div>

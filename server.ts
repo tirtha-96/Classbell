@@ -4,7 +4,7 @@ import path from "path";
 import crypto from "crypto";
 import dotenv from "dotenv";
 import JSZip from "jszip";
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { createServer as createViteServer } from "vite";
 
 dotenv.config();
@@ -135,6 +135,15 @@ function parseTimeMinutes(raw?: string | null): number | null {
   return h * 60 + m;
 }
 
+function inferRoomFromText(subjectName?: string | null, sourceText?: string | null): string | null {
+  const combined = `${subjectName ?? ""} ${sourceText ?? ""}`;
+  const match = combined.match(/\b(?:Room|Rm|R|Hall|Lab|কক্ষ)\s*[-:.#]?\s*([A-Za-z0-9০-৯-]+(?:\s*[A-Za-z0-9])?)/i);
+  if (match) {
+    return match[0].trim();
+  }
+  return null;
+}
+
 function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDuration = 50) {
   if (raw.documentType === "unknown" || !Array.isArray(raw.entries) || raw.entries.length === 0) {
     return {
@@ -162,35 +171,65 @@ function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDuration = 50
     }
   }
 
+  let hardUnclearCount = 0;
+
   const validated = deduped.map((entry) => {
     const reasons: string[] = [];
+    let isHardUnclear = false;
     if (entry.needsReview && entry.reviewReason) reasons.push(entry.reviewReason);
 
     const parsedStart = parseTimeMinutes(entry.startTime);
     let parsedEnd = parseTimeMinutes(entry.endTime);
 
     const startMinutes = parsedStart ?? 9 * 60;
-    if (parsedStart === null) reasons.push("Start time missing");
+    if (parsedStart === null) {
+      reasons.push("Start time missing");
+      isHardUnclear = true;
+    }
 
     if (parsedEnd === null) {
       parsedEnd = startMinutes + defaultDuration;
-      reasons.push(`End time missing (defaulted to ${defaultDuration}m)`);
     }
 
-    if (startMinutes >= parsedEnd) reasons.push("Start time is not before end time");
-    const duration = parsedEnd - startMinutes;
-    if (duration < 20 || duration > 240) reasons.push(`Duration unusual (${duration}m)`);
-    if (startMinutes < 6 * 60 || parsedEnd > 22 * 60) reasons.push("Time outside 06:00–22:00");
-    if (!entry.room || !entry.room.trim()) reasons.push("Room missing");
-    if (typeof entry.confidence === "number" && entry.confidence < 0.8) {
-      reasons.push(`Low confidence (${Math.round(entry.confidence * 100)}%)`);
+    if (startMinutes >= parsedEnd) {
+      reasons.push("Start time is not before end time");
+      isHardUnclear = true;
     }
+    const duration = parsedEnd - startMinutes;
+    if (duration < 20 || duration > 240) {
+      reasons.push(`Duration unusual (${duration}m)`);
+    }
+    if (startMinutes < 6 * 60 || parsedEnd > 22 * 60) {
+      reasons.push("Time outside 06:00–22:00");
+    }
+
+    const resolvedRoom =
+      entry.room && entry.room.trim()
+        ? entry.room.trim()
+        : inferRoomFromText(entry.subjectName, entry.sourceText);
+
+    if (!entry.subjectName || !entry.subjectName.trim()) {
+      reasons.push("Subject name missing");
+      isHardUnclear = true;
+    }
+
+    if (typeof entry.confidence === "number" && entry.confidence < 0.7) {
+      reasons.push(`Low confidence (${Math.round(entry.confidence * 100)}%)`);
+      isHardUnclear = true;
+    }
+
     if (raw.documentType !== "exam_schedule" && entry.kind !== "exam" && !entry.dayOfWeek) {
       reasons.push("Day of week missing");
+      isHardUnclear = true;
+    }
+
+    if (isHardUnclear) {
+      hardUnclearCount++;
     }
 
     return {
       ...entry,
+      room: resolvedRoom,
       startMinutes,
       endMinutes: Math.max(parsedEnd, startMinutes + 20),
       needsReview: reasons.length > 0 || entry.needsReview,
@@ -222,13 +261,14 @@ function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDuration = 50
   }
 
   const flaggedCount = validated.filter((e) => e.needsReview).length;
-  const isPhotoUnclear = validated.length === 0 || flaggedCount / validated.length > 0.25;
+  const isPhotoUnclear =
+    validated.length === 0 || hardUnclearCount / validated.length > 0.4;
 
   return {
     entries: validated,
     flaggedCount,
     isPhotoUnclear,
-    hasIssuesRequiringVerification: flaggedCount > 0,
+    hasIssuesRequiringVerification: hardUnclearCount > 0,
   };
 }
 
@@ -242,34 +282,55 @@ async function callGeminiWithFallback(
   let lastError: unknown = null;
 
   for (const modelId of MODEL_FALLBACK_ORDER) {
-    for (let attempt = 0; attempt < 3; attempt++) {
+    for (let attempt = 0; attempt < 2; attempt++) {
       try {
+        const config: {
+          systemInstruction: string;
+          responseMimeType: string;
+          responseSchema: typeof ROUTINE_RESPONSE_SCHEMA;
+          thinkingConfig?: { thinkingLevel: ThinkingLevel };
+        } = {
+          systemInstruction,
+          responseMimeType: "application/json",
+          responseSchema: ROUTINE_RESPONSE_SCHEMA,
+        };
+        if (modelId === "gemini-4-hydrogen") {
+          config.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
+        }
+
         const response = await ai.models.generateContent({
           model: modelId,
           contents: { parts },
-          config: {
-            systemInstruction,
-            responseMimeType: "application/json",
-            responseSchema: ROUTINE_RESPONSE_SCHEMA,
-          },
+          config,
         });
-        const text = (response.text ?? "{}").trim();
-        const parsed = JSON.parse(text) as RawExtractedRoutine;
+        const rawText = (response.text ?? "{}")
+          .trim()
+          .replace(/^```json\s*/i, "")
+          .replace(/```$/i, "")
+          .trim();
+        const parsed = JSON.parse(rawText) as RawExtractedRoutine;
         return { modelUsed: modelId, parsed };
       } catch (err: unknown) {
         lastError = err;
         const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
-        if (msg.includes("429") || msg.includes("rate")) {
-          if (msg.includes("daily") || msg.includes("quota")) {
-            break; // try next model
-          }
-          await new Promise((r) => setTimeout(r, 600 * Math.pow(2, attempt)));
+        const isTransient =
+          msg.includes("429") ||
+          msg.includes("rate") ||
+          msg.includes("503") ||
+          msg.includes("unavailable") ||
+          msg.includes("high demand") ||
+          msg.includes("500") ||
+          msg.includes("overloaded");
+
+        if (msg.includes("404") || msg.includes("not found") || msg.includes("daily") || msg.includes("quota")) {
+          break; // try next model immediately
+        }
+        if (isTransient && attempt === 0) {
+          await new Promise((r) => setTimeout(r, 500));
           continue;
         }
-        if (msg.includes("404") || msg.includes("not found")) {
-          break; // try next model
-        }
-        throw err;
+        // On second transient attempt or any model-specific error, fall back to the next model
+        break;
       }
     }
   }
@@ -369,7 +430,7 @@ async function startServer() {
       if (!ai) {
         return res.status(503).json({
           errorCode: "AI_UNAVAILABLE",
-          message: "Online AI extraction is not configured right now. You can use offline mode or load a sample routine.",
+          message: "Online AI extraction is not configured right now. You can add classes manually or import a CR routine.",
           fallbackRecommended: true,
         });
       }
@@ -423,7 +484,7 @@ async function startServer() {
     } catch {
       return res.status(502).json({
         errorCode: "ANALYSIS_FAILED",
-        message: "Could not reach the routine reader right now. Try again, switch to manual entry, or load a sample routine.",
+        message: "Routine reader service is temporarily busy. Please try again or enter classes manually.",
         fallbackRecommended: true,
       });
     }

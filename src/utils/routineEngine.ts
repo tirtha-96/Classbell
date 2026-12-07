@@ -69,43 +69,69 @@ export function getNextClassOccurrence(
   return candidates[0] ?? null;
 }
 
+async function loadDrawableImage(file: File): Promise<{ width: number; height: number; draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void; cleanup: () => void }> {
+  try {
+    const bitmap = await createImageBitmap(file);
+    return {
+      width: bitmap.width,
+      height: bitmap.height,
+      draw: (ctx, w, h) => ctx.drawImage(bitmap, 0, 0, w, h),
+      cleanup: () => bitmap.close(),
+    };
+  } catch {
+    const objectUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = () => reject(new Error("Could not decode image"));
+        el.src = objectUrl;
+      });
+      return {
+        width: img.naturalWidth || img.width,
+        height: img.naturalHeight || img.height,
+        draw: (ctx, w, h) => ctx.drawImage(img, 0, 0, w, h),
+        cleanup: () => URL.revokeObjectURL(objectUrl),
+      };
+    } catch (err) {
+      URL.revokeObjectURL(objectUrl);
+      throw err;
+    }
+  }
+}
+
 export async function preprocessImageFile(
   file: File,
   maxLongSide = 2048,
   quality = 0.85
 ): Promise<{ mimeType: string; base64: string; dataUrl: string; hash: string }> {
-  const bitmap = await createImageBitmap(file);
-  const longSide = Math.max(bitmap.width, bitmap.height);
-  const scale = longSide > maxLongSide ? maxLongSide / longSide : 1;
-  const w = Math.max(1, Math.round(bitmap.width * scale));
-  const h = Math.max(1, Math.round(bitmap.height * scale));
+  const loaded = await loadDrawableImage(file);
+  try {
+    const longSide = Math.max(loaded.width, loaded.height);
+    const scale = longSide > maxLongSide ? maxLongSide / longSide : 1;
+    const w = Math.max(1, Math.round(loaded.width * scale));
+    const h = Math.max(1, Math.round(loaded.height * scale));
 
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) throw new Error("Canvas unavailable");
-  ctx.drawImage(bitmap, 0, 0, w, h);
-  bitmap.close();
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas unavailable");
+    loaded.draw(ctx, w, h);
 
-  const dataUrl = canvas.toDataURL("image/jpeg", quality);
-  const base64 = dataUrl.split(",")[1] ?? "";
+    const dataUrl = canvas.toDataURL("image/jpeg", quality);
+    const base64 = dataUrl.split(",")[1] ?? "";
 
-  const msgUint8 = new TextEncoder().encode(base64.slice(0, 8192) + base64.length);
-  const hashBuffer = await crypto.subtle.digest("SHA-256", msgUint8);
-  const hash = Array.from(new Uint8Array(hashBuffer))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+    const msgUint8 = new TextEncoder().encode(base64.slice(0, 8192) + base64.length);
+    const hashBuffer = await crypto.subtle.digest("SHA-256", msgUint8);
+    const hash = Array.from(new Uint8Array(hashBuffer))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
 
-  return { mimeType: "image/jpeg", base64, dataUrl, hash };
-}
-
-export async function urlToPreprocessedImage(url: string): Promise<{ mimeType: string; base64: string; dataUrl: string }> {
-  const res = await fetch(url);
-  const blob = await res.blob();
-  const file = new File([blob], "sample_routine.jpg", { type: blob.type || "image/jpeg" });
-  const processed = await preprocessImageFile(file);
-  return { mimeType: processed.mimeType, base64: processed.base64, dataUrl: processed.dataUrl };
+    return { mimeType: "image/jpeg", base64, dataUrl, hash };
+  } finally {
+    loaded.cleanup();
+  }
 }
 
 // 1-Tap CR Routine Share (Compact JSON + UTF-8 Base64URL payload)
