@@ -7,15 +7,18 @@ import {
   Check,
   CheckCircle2,
   ChevronRight,
+  Clock,
   DoorOpen,
   Download,
   ImagePlus,
   Lock,
   Moon,
+  Play,
   Plus,
   RefreshCw,
   Share2,
   Smartphone,
+  Square,
   Sun,
   Trash2,
   Upload,
@@ -24,8 +27,10 @@ import {
 import { ApkDownloadModal } from "./ApkDownloadModal";
 import { ASSETS, OEM_GUIDES } from "../data/samples";
 import type {
+  AlarmScope,
   ClassEntry,
   DayCode,
+  LockScreenPrivacy,
   MobileScreen,
   OemBrand,
   PendingReviewState,
@@ -43,12 +48,33 @@ import {
   SUBJECT_ACCENTS,
 } from "../utils/i18n";
 import {
+  alarmTonePlayer,
+  BUILTIN_RINGTONES,
   computeRoutineAnalysis,
+  exportFullBackupJson,
   getNextClassOccurrence,
+  getWeekParityForDate,
   jsDayToDayCode,
   matchesSectionAndGroup,
+  resolveEffectiveEntryForDate,
 } from "../utils/routineEngine";
 import { ClassEditSheet, ReviewGridScreen } from "./ReviewAndEditView";
+
+const ROUTINE_COLOR_TAGS = ["#1D4ED8", "#059669", "#D97706", "#7C3AED", "#DC2626"];
+
+function minutesToHhmmInput(min: number): string {
+  const h = Math.floor(Math.max(0, min) / 60) % 24;
+  const m = Math.max(0, min) % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+function hhmmInputToMinutes(val: string, fallback: number): number {
+  const [hStr, mStr] = val.split(":");
+  const h = Number(hStr);
+  const m = Number(mStr);
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return fallback;
+  return Math.max(0, Math.min(23 * 60 + 59, h * 60 + m));
+}
 
 interface ClassBellWebViewsProps {
   screen: MobileScreen;
@@ -70,6 +96,7 @@ interface ClassBellWebViewsProps {
   onRetryAnalysis: () => void;
   onToggleRoutineActive: (id: string) => void;
   onRenameRoutine: (id: string, title: string) => void;
+  onChangeRoutineColor: (id: string, colorHex: string) => void;
   onDeleteRoutine: (id: string) => void;
   onSkipToday: (entryId: string, dateIso: string) => void;
   onUpdateEntry: (entry: ClassEntry) => void;
@@ -79,6 +106,10 @@ interface ClassBellWebViewsProps {
   onOpenCrImport: () => void;
   onTriggerPopup: (entry: ClassEntry) => void;
   onTriggerAlarm: (entry: ClassEntry) => void;
+  offlineQueueCount: number;
+  onRetryOfflineQueue: () => void;
+  onRestoreFullBackup: (rawJson: string) => boolean;
+  onDeleteAllData: () => void;
 }
 
 export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
@@ -101,6 +132,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
   onRetryAnalysis,
   onToggleRoutineActive,
   onRenameRoutine,
+  onChangeRoutineColor,
   onDeleteRoutine,
   onSkipToday,
   onUpdateEntry,
@@ -110,6 +142,10 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
   onOpenCrImport,
   onTriggerPopup,
   onTriggerAlarm,
+  offlineQueueCount,
+  onRetryOfflineQueue,
+  onRestoreFullBackup,
+  onDeleteAllData,
 }) => {
   const lang = settings.language;
   const bnDigits = settings.showBanglaDigits;
@@ -120,6 +156,17 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
   const [homeViewTab, setHomeViewTab] = useState<"today" | "week">("today");
   const [editingEntry, setEditingEntry] = useState<ClassEntry | null>(null);
   const [addingManual, setAddingManual] = useState(false);
+
+  // Today quick override modal
+  const [todayOverrideTarget, setTodayOverrideTarget] = useState<ClassEntry | null>(null);
+  const [todayOverrideRoom, setTodayOverrideRoom] = useState("");
+  const [todayOverrideStart, setTodayOverrideStart] = useState("09:00");
+  const [todayOverrideEnd, setTodayOverrideEnd] = useState("10:00");
+
+  // Settings helper modals
+  const [showCoursePicker, setShowCoursePicker] = useState(false);
+  const [previewToneId, setPreviewToneId] = useState<string | null>(null);
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
 
   // Add routine state
   const [routineTypeHint, setRoutineTypeHint] = useState<"auto" | RoutineType>("auto");
@@ -173,7 +220,10 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
 
   useEffect(() => {
     const id = window.setInterval(() => setNow(new Date()), 1000);
-    return () => window.clearInterval(id);
+    return () => {
+      window.clearInterval(id);
+      alarmTonePlayer.stop();
+    };
   }, []);
 
   useEffect(() => {
@@ -201,7 +251,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
           needsReview: false,
           confidence: 1,
         } satisfies ClassEntry);
-      if (settings.reminderMode === "notification_alarm") {
+      if (settings.alarmEnabled || settings.reminderMode === "notification_alarm") {
         onTriggerAlarm(sampleTarget);
       } else {
         onTriggerPopup(sampleTarget);
@@ -213,7 +263,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
       1000
     );
     return () => window.clearTimeout(timer);
-  }, [testCountdown, entries, settings.reminderMode, onTriggerAlarm, onTriggerPopup]);
+  }, [testCountdown, entries, settings.alarmEnabled, settings.reminderMode, onTriggerAlarm, onTriggerPopup]);
 
   const activeRoutineIds = useMemo(
     () => new Set(routines.filter((r) => r.isActive).map((r) => r.id)),
@@ -244,12 +294,24 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
 
   const todayIso = now.toISOString().slice(0, 10);
   const todayDayCode = jsDayToDayCode(now.getDay());
+  const todayParity = useMemo(
+    () => getWeekParityForDate(todayIso, settings.biweeklyWeekAStartDate),
+    [todayIso, settings.biweeklyWeekAStartDate]
+  );
   const todayTimeline = useMemo(
     () =>
       visibleActiveEntries
-        .filter((e) => (e.kind === "exam" && e.date ? e.date === todayIso : e.dayOfWeek === todayDayCode))
+        .filter((e) => {
+          const matchesDay = e.kind === "exam" && e.date ? e.date === todayIso : e.dayOfWeek === todayDayCode;
+          if (!matchesDay) return false;
+          if (e.isBiweekly && todayParity) {
+            return (e.weekParity ?? "A") === todayParity;
+          }
+          return true;
+        })
+        .map((e) => resolveEffectiveEntryForDate(e, todayIso))
         .sort((a, b) => a.startMinutes - b.startMinutes),
-    [visibleActiveEntries, todayIso, todayDayCode]
+    [visibleActiveEntries, todayIso, todayDayCode, todayParity]
   );
 
   const criticalPermissionsMissing =
@@ -601,17 +663,32 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                             </p>
                           </button>
 
-                          <div className="flex items-center gap-3 shrink-0">
+                          <div className="flex items-center gap-2 shrink-0">
                             {entry.room && (
                               <span className="px-3 py-1 rounded-xl bg-slate-900 dark:bg-slate-800 text-white text-xs font-bold tabular-nums">
                                 {formatDigits(entry.room, bnDigits)}
                               </span>
                             )}
+                            {homeViewTab === "today" && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const raw = entries.find((orig) => orig.id === entry.id) ?? entry;
+                                  setTodayOverrideTarget(raw);
+                                  setTodayOverrideRoom(entry.room ?? "");
+                                  setTodayOverrideStart(minutesToHhmmInput(entry.startMinutes));
+                                  setTodayOverrideEnd(minutesToHhmmInput(entry.endMinutes));
+                                }}
+                                className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-xs font-semibold text-blue-600 dark:text-blue-400 hover:border-blue-400 whitespace-nowrap"
+                              >
+                                {lang === "bn" ? "আজ পরিবর্তন" : "Today edit"}
+                              </button>
+                            )}
                             {homeViewTab === "today" && !isSkipped && (
                               <button
                                 type="button"
                                 onClick={() => onSkipToday(entry.id, todayIso)}
-                                className="text-xs font-semibold text-slate-500 hover:text-rose-600"
+                                className="px-2 py-1.5 text-xs font-semibold text-slate-500 hover:text-rose-600 whitespace-nowrap"
                               >
                                 {t.skipToday}
                               </button>
@@ -780,6 +857,26 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
               {t.cancelBtn}
             </button>
           </div>
+
+          {offlineQueueCount > 0 && (
+            <div className="p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-xs font-semibold text-blue-900 dark:text-blue-200">
+                <Clock className="w-4 h-4 text-blue-600 shrink-0" />
+                <span>
+                  {lang === "bn"
+                    ? `${formatDigits(offlineQueueCount, bnDigits)}টি অফলাইন স্ক্যান কিউয়ে অপেক্ষমাণ`
+                    : `${offlineQueueCount} offline scan(s) queued for automatic retry`}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={onRetryOfflineQueue}
+                className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+              >
+                {lang === "bn" ? "এখনই চেষ্টা করুন" : "Retry now"}
+              </button>
+            </div>
+          )}
 
           {analysisError && (
             <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 space-y-3">
@@ -1194,11 +1291,40 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                         </div>
                       )}
 
+                      <div className="flex items-center justify-between gap-2 pt-2">
+                        <div className="flex items-center gap-1.5">
+                          {ROUTINE_COLOR_TAGS.map((hex) => {
+                            const selected = (r.colorTagHex || "#1D4ED8") === hex;
+                            return (
+                              <button
+                                key={hex}
+                                type="button"
+                                onClick={() => onChangeRoutineColor(r.id, hex)}
+                                aria-label={`Color tag ${hex}`}
+                                className={`w-6 h-6 rounded-full border-2 transition-transform ${
+                                  selected
+                                    ? "scale-110 border-slate-900 dark:border-white"
+                                    : "border-transparent opacity-70 hover:opacity-100"
+                                }`}
+                                style={{ backgroundColor: hex }}
+                              />
+                            );
+                          })}
+                        </div>
+                        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                          {r.selectedSections.length > 0
+                            ? `${lang === "bn" ? "সেকশন:" : "Filter:"} ${r.selectedSections.join(", ")}`
+                            : lang === "bn"
+                            ? "সব সেকশন"
+                            : "All sections"}
+                        </span>
+                      </div>
+
                       <div className="flex items-center gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
                         <button
                           type="button"
                           onClick={() => onOpenCrShare(r, rEntries)}
-                          className="flex-1 py-2.5 px-4 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors"
+                          className="flex-1 min-h-[44px] py-2.5 px-4 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors"
                         >
                           <Share2 className="w-4 h-4" />
                           {t.shareWithClassmates}
@@ -1206,7 +1332,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                         <button
                           type="button"
                           onClick={() => onDeleteRoutine(r.id)}
-                          className="p-2.5 rounded-2xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 hover:bg-rose-100"
+                          className="min-h-[44px] min-w-[44px] p-2.5 rounded-2xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 hover:bg-rose-100 flex items-center justify-center"
                           aria-label="Delete routine"
                         >
                           <Trash2 className="w-4 h-4" />
@@ -1218,33 +1344,65 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
               )}
             </div>
 
-            <div className="lg:col-span-4 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-              <div className="flex items-center justify-between">
-                <div>
-                  <p className="text-sm font-bold text-slate-900 dark:text-white">
-                    {lang === "bn" ? "ছুটির মোড" : "Vacation mode"}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {lang === "bn"
-                      ? "নির্দিষ্ট তারিখ পর্যন্ত অ্যালার্ম বিরতি"
-                      : "Pause all reminders until a chosen date"}
-                  </p>
+            <div className="lg:col-span-4 space-y-4">
+              <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div>
+                    <p className="text-sm font-bold text-slate-900 dark:text-white">
+                      {lang === "bn" ? "ছুটির মোড" : "Vacation mode"}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      {lang === "bn"
+                        ? "নির্দিষ্ট তারিখ পর্যন্ত অ্যালার্ম বিরতি"
+                        : "Pause all reminders until a chosen date"}
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={settings.vacationModeEnabled}
+                    onChange={(e) => onUpdateSettings({ vacationModeEnabled: e.target.checked })}
+                    className="w-5 h-5 accent-blue-600"
+                  />
                 </div>
-                <input
-                  type="checkbox"
-                  checked={settings.vacationModeEnabled}
-                  onChange={(e) => onUpdateSettings({ vacationModeEnabled: e.target.checked })}
-                  className="w-5 h-5 accent-blue-600"
-                />
+                {settings.vacationModeEnabled && (
+                  <input
+                    type="date"
+                    value={settings.vacationUntilDate ?? ""}
+                    onChange={(e) => onUpdateSettings({ vacationUntilDate: e.target.value || null })}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+                  />
+                )}
               </div>
-              {settings.vacationModeEnabled && (
-                <input
-                  type="date"
-                  value={settings.vacationUntilDate ?? ""}
-                  onChange={(e) => onUpdateSettings({ vacationUntilDate: e.target.value || null })}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
-                />
-              )}
+
+              <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-2.5">
+                <p className="text-sm font-bold text-slate-900 dark:text-white">
+                  {lang === "bn" ? "পাক্ষিক ল্যাব (Week A শুরু)" : "Biweekly Week-A anchor"}
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {lang === "bn"
+                    ? "সপ্তাহ-A যে সপ্তাহে শুরু হবে তার তারিখ দিন"
+                    : "Pick any date inside Week A for 0.75-credit / odd-even lab weeks"}
+                </p>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="date"
+                    value={settings.biweeklyWeekAStartDate ?? ""}
+                    onChange={(e) =>
+                      onUpdateSettings({ biweeklyWeekAStartDate: e.target.value || null })
+                    }
+                    className="flex-1 h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
+                  />
+                  {settings.biweeklyWeekAStartDate && (
+                    <button
+                      type="button"
+                      onClick={() => onUpdateSettings({ biweeklyWeekAStartDate: null })}
+                      className="px-3 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold"
+                    >
+                      {lang === "bn" ? "মুছুন" : "Clear"}
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -1359,19 +1517,33 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
               </div>
 
               <div className="rounded-3xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/60 p-5 space-y-3">
+                {nextClass && (
+                  <div className="p-3 rounded-2xl bg-white/80 dark:bg-slate-900/70 border border-blue-200/70 dark:border-blue-800 text-xs">
+                    <p className="text-slate-500 dark:text-slate-400">
+                      {lang === "bn" ? "পরবর্তী নির্ধারিত রিমাইন্ডার" : "Next scheduled reminder"}
+                    </p>
+                    <p className="font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
+                      {nextClass.entry.subjectName} · {formatDigits(nextClass.leadMinutes, bnDigits)}{" "}
+                      {lang === "bn" ? "মি. আগে" : "min before"}
+                    </p>
+                  </div>
+                )}
+
                 <button
                   type="button"
                   onClick={() => {
                     setTestResultPrompt(false);
-                    setTestCountdown(5);
+                    setTestCountdown(10);
                   }}
-                  className="w-full py-3 px-4 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition-colors"
+                  className="w-full min-h-[44px] py-3 px-4 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition-colors"
                 >
                   {testCountdown !== null
                     ? lang === "bn"
                       ? `টেস্ট অ্যালার্ট আসছে (${formatDigits(testCountdown, bnDigits)} সে.)...`
-                      : `Firing test reminder in ${testCountdown}s...`
-                    : t.testReminderBtn}
+                      : `Firing 10s test reminder in ${testCountdown}s...`
+                    : lang === "bn"
+                    ? "১০ সেকেন্ডে টেস্ট রিমাইন্ডার পাঠান"
+                    : "Send a 10-second test reminder"}
                 </button>
 
                 {testResultPrompt && (
@@ -1405,6 +1577,57 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                   </p>
                 )}
               </div>
+
+              <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                <p className="text-sm font-bold text-slate-900 dark:text-white">
+                  {lang === "bn" ? "সম্পূর্ণ ব্যাকআপ ও পুনরুদ্ধার" : "Full backup & restore"}
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {lang === "bn"
+                    ? "সব রুটিন, সেটিংস ও বাদ দেওয়া ক্লাস JSON ফাইলে সংরক্ষণ করুন"
+                    : "Export or restore all routines, settings, and skipped dates offline"}
+                </p>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const json = exportFullBackupJson(
+                        routines,
+                        entries,
+                        Array.from(skippedKeys),
+                        settings
+                      );
+                      const blob = new Blob([json], { type: "application/json" });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = `classbell-backup-${todayIso}.json`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="min-h-[44px] px-3 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold text-slate-900 dark:text-white inline-flex items-center justify-center gap-1.5"
+                  >
+                    <Download className="w-4 h-4" />
+                    {lang === "bn" ? "ব্যাকআপ এক্সপোর্ট" : "Export backup"}
+                  </button>
+                  <label className="min-h-[44px] px-3 rounded-2xl border border-slate-200 dark:border-slate-700 hover:border-blue-500 text-xs font-semibold text-slate-900 dark:text-white inline-flex items-center justify-center gap-1.5 cursor-pointer">
+                    <input
+                      type="file"
+                      accept=".json,application/json"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const f = e.target.files?.[0];
+                        e.target.value = "";
+                        if (!f) return;
+                        const text = await f.text();
+                        onRestoreFullBackup(text);
+                      }}
+                    />
+                    <Upload className="w-4 h-4" />
+                    {lang === "bn" ? "পুনরুদ্ধার" : "Restore file"}
+                  </label>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -1413,6 +1636,271 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
       {screen === "settings" && (
         <div className="max-w-2xl mx-auto space-y-5">
           <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white">{t.tabs.settings}</h1>
+
+          {/* Alarm & Ringtone Chooser Card */}
+          <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4 text-sm">
+            <div className="flex items-center justify-between gap-3">
+              <div>
+                <p className="font-bold text-slate-900 dark:text-white">
+                  {lang === "bn" ? "অ্যালার্ম চালু (ক্লাস ও পরীক্ষা)" : "Alarm (Class & Exam)"}
+                </p>
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  {lang === "bn"
+                    ? "নোটিফিকেশনের পাশাপাশি রিং ও লক-স্ক্রিন অ্যালার্ট"
+                    : "Rings with chosen tone, fade-in & lock-screen alert"}
+                </p>
+              </div>
+              <input
+                type="checkbox"
+                checked={settings.alarmEnabled}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    alarmEnabled: e.target.checked,
+                    reminderMode: e.target.checked ? "notification_alarm" : "notification",
+                  })
+                }
+                className="w-5 h-5 accent-blue-600"
+              />
+            </div>
+
+            <div className="space-y-2">
+              <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                {lang === "bn" ? "কোন ক্লাসে অ্যালার্ম বাজবে" : "Alarm scope"}
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                {(
+                  [
+                    { id: "all_classes", label: lang === "bn" ? "সব ক্লাস" : "All classes" },
+                    { id: "first_class_only", label: lang === "bn" ? "প্রথম ক্লাস" : "First class" },
+                    { id: "selected_courses", label: lang === "bn" ? "নির্বাচিত কোর্স" : "Courses" },
+                    { id: "exams_only", label: lang === "bn" ? "শুধু পরীক্ষা" : "Exams only" },
+                  ] as Array<{ id: AlarmScope; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      onUpdateSettings({ alarmScope: opt.id });
+                      if (opt.id === "selected_courses") setShowCoursePicker(true);
+                    }}
+                    className={`min-h-[40px] px-2.5 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
+                      settings.alarmScope === opt.id
+                        ? "bg-blue-600 text-white"
+                        : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300"
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              {settings.alarmScope === "selected_courses" && (
+                <button
+                  type="button"
+                  onClick={() => setShowCoursePicker(true)}
+                  className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-blue-600 dark:text-blue-400"
+                >
+                  {lang === "bn"
+                    ? `কোর্স বাছাই (${formatDigits(settings.selectedAlarmCourseKeys.length, bnDigits)}টি)`
+                    : `Select courses (${settings.selectedAlarmCourseKeys.length} chosen)`}
+                </button>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <div>
+                <label className="text-[11px] font-semibold text-slate-500">
+                  {lang === "bn" ? "নোটিফিকেশন আগে" : "Notif lead time"}
+                </label>
+                <select
+                  value={settings.leadTimeMinutes}
+                  onChange={(e) => onUpdateSettings({ leadTimeMinutes: Number(e.target.value) })}
+                  className="mt-1 w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 text-xs font-semibold"
+                >
+                  {[5, 10, 15, 30].map((m) => (
+                    <option key={m} value={m}>
+                      {formatDigits(m, bnDigits)} min
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="text-[11px] font-semibold text-slate-500">
+                  {lang === "bn" ? "অ্যালার্ম আগে" : "Alarm lead time"}
+                </label>
+                <select
+                  value={settings.alarmLeadTimeMinutes}
+                  onChange={(e) =>
+                    onUpdateSettings({ alarmLeadTimeMinutes: Number(e.target.value) })
+                  }
+                  className="mt-1 w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 text-xs font-semibold"
+                >
+                  {[5, 10, 15, 30].map((m) => (
+                    <option key={m} value={m}>
+                      {formatDigits(m, bnDigits)} min
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label className="text-[11px] font-semibold text-slate-500">
+                  {lang === "bn" ? "প্রস্তুতি/যাতায়াত" : "Prep / travel"}
+                </label>
+                <select
+                  value={settings.prepTravelMinutes}
+                  onChange={(e) => onUpdateSettings({ prepTravelMinutes: Number(e.target.value) })}
+                  className="mt-1 w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 text-xs font-semibold"
+                >
+                  {[0, 15, 30, 45].map((m) => (
+                    <option key={m} value={m}>
+                      {m === 0 ? "0 min" : `+${formatDigits(m, bnDigits)} min`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold">
+                  {lang === "bn" ? "ধীরে শব্দ বাড়বে" : "Gradual fade-in"}
+                </span>
+                <input
+                  type="checkbox"
+                  checked={settings.alarmGradualVolume}
+                  onChange={(e) => onUpdateSettings({ alarmGradualVolume: e.target.checked })}
+                  className="w-4 h-4 accent-blue-600"
+                />
+              </div>
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold">
+                  {lang === "bn" ? "অটো-স্টপ সময়" : "Auto-stop"}
+                </span>
+                <select
+                  value={settings.alarmAutoStopSeconds}
+                  onChange={(e) =>
+                    onUpdateSettings({ alarmAutoStopSeconds: Number(e.target.value) })
+                  }
+                  className="h-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 text-xs font-semibold"
+                >
+                  {[30, 60, 120].map((s) => (
+                    <option key={s} value={s}>
+                      {s}s
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-semibold">
+                <span>{lang === "bn" ? "অ্যালার্ম ভলিউম" : "Alarm volume"}</span>
+                <span className="tabular-nums">{formatDigits(settings.alarmVolumePercent, bnDigits)}%</span>
+              </div>
+              <input
+                type="range"
+                min={10}
+                max={100}
+                value={settings.alarmVolumePercent}
+                onChange={(e) => onUpdateSettings({ alarmVolumePercent: Number(e.target.value) })}
+                className="w-full accent-blue-600"
+              />
+            </div>
+
+            <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                {lang === "bn" ? "ক্লাস ও পরীক্ষার রিংটোন" : "Ringtone chooser (Class & Exam)"}
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="text-[11px] text-slate-500">
+                    {lang === "bn" ? "ক্লাসের সুর" : "Class tone"}
+                  </label>
+                  <div className="flex items-center gap-1.5 mt-1">
+                    <select
+                      value={settings.classRingtoneId}
+                      onChange={(e) => onUpdateSettings({ classRingtoneId: e.target.value })}
+                      className="flex-1 h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 text-xs font-semibold"
+                    >
+                      {BUILTIN_RINGTONES.map((tone) => (
+                        <option key={tone.id} value={tone.id}>
+                          {lang === "bn" ? tone.labelBn : tone.labelEn}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (previewToneId === settings.classRingtoneId) {
+                          alarmTonePlayer.stop();
+                          setPreviewToneId(null);
+                        } else {
+                          alarmTonePlayer.start({
+                            toneId: settings.classRingtoneId,
+                            volume: settings.alarmVolumePercent / 100,
+                            gradual: false,
+                            singlePreview: true,
+                          });
+                          setPreviewToneId(settings.classRingtoneId);
+                        }
+                      }}
+                      aria-label="Preview class ringtone"
+                      className="h-10 w-10 rounded-xl bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0"
+                    >
+                      {previewToneId === settings.classRingtoneId ? (
+                        <Square className="w-3.5 h-3.5" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="text-[11px] text-slate-500">
+                    {lang === "bn" ? "পরীক্ষার সুর" : "Exam tone"}
+                  </label>
+                  <div className="flex items-center gap-1.5 mt-1">
+                    <select
+                      value={settings.examRingtoneId}
+                      onChange={(e) => onUpdateSettings({ examRingtoneId: e.target.value })}
+                      className="flex-1 h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 text-xs font-semibold"
+                    >
+                      {BUILTIN_RINGTONES.map((tone) => (
+                        <option key={tone.id} value={tone.id}>
+                          {lang === "bn" ? tone.labelBn : tone.labelEn}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (previewToneId === settings.examRingtoneId) {
+                          alarmTonePlayer.stop();
+                          setPreviewToneId(null);
+                        } else {
+                          alarmTonePlayer.start({
+                            toneId: settings.examRingtoneId,
+                            volume: settings.alarmVolumePercent / 100,
+                            gradual: false,
+                            singlePreview: true,
+                          });
+                          setPreviewToneId(settings.examRingtoneId);
+                        }
+                      }}
+                      aria-label="Preview exam ringtone"
+                      className="h-10 w-10 rounded-xl bg-rose-50 dark:bg-rose-950 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0"
+                    >
+                      {previewToneId === settings.examRingtoneId ? (
+                        <Square className="w-3.5 h-3.5" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
 
           <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 text-sm">
             <div className="p-4 flex items-center justify-between">
@@ -1468,6 +1956,29 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
 
             <div className="p-4 flex items-center justify-between gap-2">
               <span className="font-bold text-slate-900 dark:text-white">
+                {lang === "bn" ? "লক-স্ক্রিন গোপনীয়তা" : "Lock-screen privacy"}
+              </span>
+              <select
+                value={settings.lockScreenPrivacy}
+                onChange={(e) =>
+                  onUpdateSettings({ lockScreenPrivacy: e.target.value as LockScreenPrivacy })
+                }
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-semibold"
+              >
+                <option value="show_all">
+                  {lang === "bn" ? "সব তথ্য দেখান" : "Show room & course"}
+                </option>
+                <option value="hide_details">
+                  {lang === "bn" ? "লক-স্ক্রিনে তথ্য লুকান" : "Hide details on lock screen"}
+                </option>
+                <option value="hide_on_lockscreen">
+                  {lang === "bn" ? "লক-স্ক্রিনে দেখাবেন না" : "Hide from lock screen"}
+                </option>
+              </select>
+            </div>
+
+            <div className="p-4 flex items-center justify-between gap-2">
+              <span className="font-bold text-slate-900 dark:text-white">
                 {lang === "bn" ? "টাইমজোন (Timezone)" : "Timezone"}
               </span>
               <select
@@ -1485,40 +1996,6 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                 <option value="America/New_York">America/New_York</option>
                 <option value="America/Los_Angeles">America/Los_Angeles</option>
                 <option value="UTC">UTC</option>
-              </select>
-            </div>
-
-            <div className="p-4 flex items-center justify-between gap-2">
-              <span className="font-bold text-slate-900 dark:text-white">
-                {lang === "bn" ? "কত মিনিট আগে অ্যালার্ট" : "Class lead time"}
-              </span>
-              <select
-                value={settings.leadTimeMinutes}
-                onChange={(e) => onUpdateSettings({ leadTimeMinutes: Number(e.target.value) })}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-semibold"
-              >
-                <option value={5}>5 min</option>
-                <option value={10}>10 min (Default)</option>
-                <option value={15}>15 min</option>
-                <option value={30}>30 min</option>
-              </select>
-            </div>
-
-            <div className="p-4 flex items-center justify-between gap-2">
-              <span className="font-bold text-slate-900 dark:text-white">
-                {lang === "bn" ? "রিমাইন্ডারের ধরন" : "Reminder mode"}
-              </span>
-              <select
-                value={settings.reminderMode}
-                onChange={(e) =>
-                  onUpdateSettings({
-                    reminderMode: e.target.value as "notification" | "notification_alarm",
-                  })
-                }
-                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-semibold"
-              >
-                <option value="notification">Notification only</option>
-                <option value="notification_alarm">Notification + Alarm</option>
               </select>
             </div>
 
@@ -1548,7 +2025,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
             <div className="p-4 flex items-center justify-between">
               <div>
                 <p className="font-bold text-slate-900 dark:text-white">
-                  {lang === "bn" ? "পরীক্ষার আগের রাত ৯টায় অ্যালার্ট" : "Exam night-before reminder (9 PM)"}
+                  {lang === "bn" ? "পরীক্ষার আগের রাত ৮টায় অ্যালার্ট" : "Exam night-before reminder (8 PM)"}
                 </p>
                 <p className="text-xs text-slate-500">
                   {lang === "bn"
@@ -1584,7 +2061,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
             >
               <span className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <Lock className="w-4 h-4 text-blue-600" />
-                {lang === "bn" ? "গোপনীয়তা নীতি (Privacy Policy)" : "Privacy Policy"}
+                {lang === "bn" ? "গোপনীয়তা নীতি ও ডেটা মুছুন" : "Privacy Policy & Data Controls"}
               </span>
               <ChevronRight className="w-4 h-4 text-slate-400" />
             </button>
@@ -1608,14 +2085,202 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
           </div>
           <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-3 text-sm leading-relaxed text-slate-700 dark:text-slate-300">
             <p>
-              <strong>1. No accounts, no tracking, no ads:</strong> ClassBell never asks you to sign in, never collects analytics, and stores your routines solely on your device.
+              <strong>1. No accounts, no tracking, no ads:</strong> ClassBell never asks you to sign in, never collects analytics, and stores your routines locally on your device.
             </p>
             <p>
-              <strong>2. Routine photo processing:</strong> Your routine photo is sent to Google&apos;s Gemini service only to read the table. Do not include personal information. Nothing is stored on any server by this app.
+              <strong>2. Gemini free-tier photo processing:</strong> Uploaded routine photos are sent to Google Gemini solely to extract the timetable grid. Because ClassBell runs on the free API tier, Google may process prompts under its free-tier terms — do not upload photos containing sensitive personal info.
             </p>
             <p>
-              <strong>3. Offline classmate sharing:</strong> Verified routines can be shared directly as compact .json files or links between classmates with zero AI quota.
+              <strong>3. Offline classmate sharing & full delete:</strong> Verified routines travel offline via compact .json, links, or QR code. You can permanently wipe all saved routines, alerts, and settings below.
             </p>
+          </div>
+
+          <div className="rounded-3xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 p-5 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="text-sm font-bold text-rose-900 dark:text-rose-200">
+                {lang === "bn" ? "আমার সব ডেটা মুছে ফেলুন" : "Delete all my data"}
+              </p>
+              <p className="text-xs text-rose-700 dark:text-rose-300">
+                {lang === "bn"
+                  ? "ডিভাইস থেকে সব রুটিন, রিমাইন্ডার এবং সেটিংস স্থায়ীভাবে মুছে যাবে"
+                  : "Erases every routine, alarm, skipped date, and preference on this device"}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setConfirmDeleteAll(true)}
+              className="min-h-[44px] px-4 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+            >
+              {lang === "bn" ? "সব ডেটা মুছুন" : "Delete all data"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Today Quick Override Modal */}
+      {todayOverrideTarget && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              {lang === "bn" ? "শুধুমাত্র আজকের রুম / সময় বদল" : "Moved / room changed today"}
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              {todayOverrideTarget.subjectName} · {todayIso}
+            </p>
+            <div className="space-y-3">
+              <div>
+                <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  {lang === "bn" ? "আজকের রুম নম্বর" : "Room today"}
+                </label>
+                <input
+                  type="text"
+                  value={todayOverrideRoom}
+                  onChange={(e) => setTodayOverrideRoom(e.target.value)}
+                  className="mt-1 w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    {lang === "bn" ? "শুরু" : "Start today"}
+                  </label>
+                  <input
+                    type="time"
+                    value={todayOverrideStart}
+                    onChange={(e) => setTodayOverrideStart(e.target.value)}
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                    {lang === "bn" ? "শেষ" : "End today"}
+                  </label>
+                  <input
+                    type="time"
+                    value={todayOverrideEnd}
+                    onChange={(e) => setTodayOverrideEnd(e.target.value)}
+                    className="mt-1 w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-sm"
+                  />
+                </div>
+              </div>
+            </div>
+            <div className="flex gap-2.5 pt-2">
+              <button
+                type="button"
+                onClick={() => setTodayOverrideTarget(null)}
+                className="flex-1 h-11 rounded-2xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold"
+              >
+                {t.cancelBtn}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onUpdateEntry({
+                    ...todayOverrideTarget,
+                    todayOverrideDate: todayIso,
+                    todayOverrideRoom: todayOverrideRoom.trim() || null,
+                    todayOverrideStartMinutes: hhmmInputToMinutes(
+                      todayOverrideStart,
+                      todayOverrideTarget.startMinutes
+                    ),
+                    todayOverrideEndMinutes: hhmmInputToMinutes(
+                      todayOverrideEnd,
+                      todayOverrideTarget.endMinutes
+                    ),
+                  });
+                  setTodayOverrideTarget(null);
+                }}
+                className="flex-1 h-11 rounded-2xl bg-blue-600 text-white text-xs font-bold"
+              >
+                {lang === "bn" ? "আজকের জন্য সেভ" : "Apply for today"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Selected Courses Picker for Alarm */}
+      {showCoursePicker && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-md max-h-[80vh] flex flex-col rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              {lang === "bn" ? "অ্যালার্মের কোর্স নির্বাচন" : "Select courses for alarm"}
+            </h3>
+            <div className="overflow-y-auto space-y-2 flex-1">
+              {activeAnalysis.courses.map((c) => {
+                const key = (c.courseCode || c.courseTitle).trim().toLowerCase();
+                const selected = settings.selectedAlarmCourseKeys.includes(key);
+                return (
+                  <label
+                    key={c.key}
+                    className="flex items-center gap-3 p-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selected}
+                      onChange={(e) => {
+                        const next = e.target.checked
+                          ? [...new Set([...settings.selectedAlarmCourseKeys, key])]
+                          : settings.selectedAlarmCourseKeys.filter((k) => k !== key);
+                        onUpdateSettings({ selectedAlarmCourseKeys: next });
+                      }}
+                      className="w-4 h-4 accent-blue-600"
+                    />
+                    <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                      {c.courseCode ? `${c.courseCode} · ` : ""}
+                      {c.courseTitle}
+                    </span>
+                  </label>
+                );
+              })}
+              {activeAnalysis.courses.length === 0 && (
+                <p className="text-xs text-slate-500">
+                  {lang === "bn" ? "কোনো সক্রিয় কোর্স নেই" : "Add an active routine first"}
+                </p>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowCoursePicker(false)}
+              className="h-11 rounded-2xl bg-blue-600 text-white text-xs font-bold"
+            >
+              {lang === "bn" ? "সম্পন্ন" : "Done"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Confirm Delete All Data Modal */}
+      {confirmDeleteAll && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="w-full max-w-sm rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl">
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              {lang === "bn" ? "সব ডেটা মুছে ফেলবেন?" : "Erase everything permanently?"}
+            </h3>
+            <p className="text-xs text-slate-600 dark:text-slate-300">
+              {lang === "bn"
+                ? "এই কাজটি ফিরিয়ে আনা যাবে না। চাইলে আগে ব্যাকআপ নিয়ে রাখুন।"
+                : "This cannot be undone. Export a backup first if you might need your schedules."}
+            </p>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteAll(false)}
+                className="flex-1 h-11 rounded-2xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold"
+              >
+                {t.cancelBtn}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setConfirmDeleteAll(false);
+                  onDeleteAllData();
+                }}
+                className="flex-1 h-11 rounded-2xl bg-rose-600 text-white text-xs font-bold"
+              >
+                {lang === "bn" ? "হ্যাঁ, মুছুন" : "Yes, delete all"}
+              </button>
+            </div>
           </div>
         </div>
       )}

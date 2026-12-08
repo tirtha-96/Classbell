@@ -31,6 +31,8 @@ enum class DayCode(val labelEn: String, val labelBn: String, val javaDayValue: I
 enum class ReminderMode { NOTIFICATION_ONLY, NOTIFICATION_AND_ALARM }
 enum class AppTheme { SYSTEM, LIGHT, DARK }
 enum class AppLanguage(val tag: String) { EN("en"), BN("bn") }
+enum class LockScreenPrivacy { SHOW_ALL, HIDE_DETAILS, HIDE_ON_LOCKSCREEN }
+enum class AlarmScope { ALL_CLASSES, FIRST_CLASS_ONLY, SELECTED_COURSES, EXAMS_ONLY }
 
 @Entity(tableName = "routines")
 data class RoutineEntity(
@@ -42,7 +44,8 @@ data class RoutineEntity(
     val validFromEpochDay: Long? = null,
     val validToEpochDay: Long? = null,
     val isActive: Boolean = true,
-    val savedPhotoUri: String? = null
+    val savedPhotoUri: String? = null,
+    val colorTagHex: String = "#1D4ED8"
 )
 
 @Entity(
@@ -78,7 +81,13 @@ data class ClassEntryEntity(
     val needsReview: Boolean = false,
     val reviewReason: String? = null,
     val confidence: Double = 1.0,
-    val sourceText: String? = null
+    val sourceText: String? = null,
+    val isBiweekly: Boolean = false,
+    val weekParity: String? = null,
+    val todayOverrideDateIso: String? = null,
+    val todayOverrideRoom: String? = null,
+    val todayOverrideStartMinutes: Int? = null,
+    val todayOverrideEndMinutes: Int? = null
 )
 
 @Entity(tableName = "skipped_occurrences", primaryKeys = ["entryId", "dateIso"])
@@ -92,4 +101,14 @@ data class AnalysisCacheEntity(
     @PrimaryKey val imageHash: String,
     val responseJson: String,
     val cachedAt: Long
+)
+
+@Entity(tableName = "pending_offline_jobs")
+data class PendingOfflineJobEntity(
+    @PrimaryKey val id: String,
+    val urisCsv: String,
+    val typeHint: String,
+    val createdAt: Long,
+    val status: String = "QUEUED",
+    val errorNote: String? = null
 )

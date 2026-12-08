@@ -1,0 +1,12 @@
+{
+  "expectedWorkingDays": [
+    "SAT",
+    "SUN",
+    "MON",
+    "TUE",
+    "WED",
+    "THU"
+  ],
+  "shorthandExpandedCount": 8,
+  "biweeklyLabCode": "CSE 3202"
+}

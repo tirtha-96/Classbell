@@ -6,6 +6,8 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.SystemClock
 import android.view.View
 import android.widget.RemoteViews
 import androidx.core.app.NotificationCompat
@@ -13,16 +15,21 @@ import com.classbell.bd.MainActivity
 import com.classbell.bd.R
 import com.classbell.bd.data.local.ClassEntryEntity
 import com.classbell.bd.data.local.EntryKind
+import com.classbell.bd.data.local.LockScreenPrivacy
 import com.classbell.bd.ui.alert.ClassAlertActivity
 
 object NotificationRenderer {
-    const val CHANNEL_CLASS_REMINDER = "classbell_reminders_v1"
     const val CHANNEL_ALARM_SERVICE = "classbell_alarm_fg_v1"
+    const val GROUP_KEY_CLASSES = "com.classbell.bd.CLASS_ALERTS"
+    private const val SUMMARY_NOTIFICATION_ID = 77001
 
-    fun ensureChannels(context: Context) {
+    fun getReminderChannelId(version: Int = 1): String = "class_reminders_v${version.coerceAtLeast(1)}"
+
+    fun ensureChannels(context: Context, channelVersion: Int = 1) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val reminderChannelId = getReminderChannelId(channelVersion)
         val reminderChannel = NotificationChannel(
-            CHANNEL_CLASS_REMINDER,
+            reminderChannelId,
             context.getString(R.string.notif_channel_name),
             NotificationManager.IMPORTANCE_HIGH
         ).apply {
@@ -37,6 +44,7 @@ object NotificationRenderer {
         ).apply {
             lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             setSound(null, null)
+            enableVibration(false)
         }
         nm.createNotificationChannel(reminderChannel)
         nm.createNotificationChannel(alarmChannel)
@@ -47,22 +55,43 @@ object NotificationRenderer {
         entry: ClassEntryEntity,
         dateIso: String,
         leadMinutes: Int,
+        classStartMillis: Long,
         isNightBefore: Boolean,
         banglaDigits: Boolean,
-        snoozeMinutes: Int
+        snoozeMinutes: Int,
+        lockScreenPrivacy: LockScreenPrivacy = LockScreenPrivacy.SHOW_ALL,
+        channelVersion: Int = 1,
+        useFullScreenIntent: Boolean = false
     ) {
-        ensureChannels(context)
+        ensureChannels(context, channelVersion)
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val notifId = entry.id.hashCode()
+        val isExam = entry.kind == EntryKind.EXAM
 
-        val timeText = formatRange(entry.startMinutes, entry.endMinutes, banglaDigits)
+        val effectiveStartMin = if (entry.todayOverrideDateIso == dateIso && entry.todayOverrideStartMinutes != null) {
+            entry.todayOverrideStartMinutes
+        } else {
+            entry.startMinutes
+        }
+        val effectiveEndMin = if (entry.todayOverrideDateIso == dateIso && entry.todayOverrideEndMinutes != null) {
+            entry.todayOverrideEndMinutes
+        } else {
+            entry.endMinutes
+        }
+        val effectiveRoom = if (entry.todayOverrideDateIso == dateIso && !entry.todayOverrideRoom.isNullOrBlank()) {
+            entry.todayOverrideRoom
+        } else {
+            entry.room
+        }
+
+        val timeText = formatRange(effectiveStartMin, effectiveEndMin, banglaDigits)
         val startsInText = if (isNightBefore) {
             context.getString(R.string.notif_tomorrow_exam)
         } else {
             context.getString(R.string.notif_starts_in, formatDigits(leadMinutes.toString(), banglaDigits))
         }
 
-        val roomText = entry.room?.takeIf { it.isNotBlank() }?.let { formatDigits(it, banglaDigits) }
+        val roomText = effectiveRoom?.takeIf { it.isNotBlank() }?.let { formatDigits(it, banglaDigits) }
         val classTitle = listOfNotNull(entry.subjectName, entry.subjectCode?.takeIf { it.isNotBlank() }).joinToString(" · ")
         val secondary = listOfNotNull(
             entry.teacher?.takeIf { it.isNotBlank() },
@@ -77,21 +106,33 @@ object NotificationRenderer {
             } else {
                 setViewVisibility(R.id.tv_room_pill, View.GONE)
             }
+            setViewVisibility(R.id.tv_exam_badge_collapsed, if (isExam) View.VISIBLE else View.GONE)
             setTextViewText(R.id.tv_class_title, classTitle)
             setTextViewText(R.id.tv_time_chip, "$timeText • $startsInText")
         }
 
+        val remainingMs = (classStartMillis - System.currentTimeMillis()).coerceAtLeast(0L)
         val expanded = RemoteViews(context.packageName, R.layout.notification_class_expanded).apply {
-            if (entry.kind == EntryKind.EXAM) {
-                setViewVisibility(R.id.tv_exam_badge, View.VISIBLE)
-            } else {
-                setViewVisibility(R.id.tv_exam_badge, View.GONE)
-            }
+            setViewVisibility(R.id.ll_exam_banner, if (isExam) View.VISIBLE else View.GONE)
             if (roomText != null) {
                 setViewVisibility(R.id.tv_room_pill, View.VISIBLE)
                 setTextViewText(R.id.tv_room_pill, roomText)
             } else {
                 setViewVisibility(R.id.tv_room_pill, View.GONE)
+            }
+            if (!isNightBefore && remainingMs > 0L) {
+                setViewVisibility(R.id.chronometer_countdown, View.VISIBLE)
+                setChronometer(
+                    R.id.chronometer_countdown,
+                    SystemClock.elapsedRealtime() + remainingMs,
+                    null,
+                    true
+                )
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                    setChronometerCountDown(R.id.chronometer_countdown, true)
+                }
+            } else {
+                setViewVisibility(R.id.chronometer_countdown, View.GONE)
             }
             setTextViewText(R.id.tv_class_title, classTitle)
             setTextViewText(R.id.tv_time_range, timeText)
@@ -140,24 +181,78 @@ object NotificationRenderer {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val builder = NotificationCompat.Builder(context, CHANNEL_CLASS_REMINDER)
+        val channelId = getReminderChannelId(channelVersion)
+        val visibilityConst = when (lockScreenPrivacy) {
+            LockScreenPrivacy.SHOW_ALL -> NotificationCompat.VISIBILITY_PUBLIC
+            LockScreenPrivacy.HIDE_DETAILS -> NotificationCompat.VISIBILITY_PRIVATE
+            LockScreenPrivacy.HIDE_ON_LOCKSCREEN -> NotificationCompat.VISIBILITY_SECRET
+        }
+
+        val publicFallback = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-            .setContentTitle(classTitle)
-            .setContentText(listOfNotNull(roomText, timeText).joinToString(" • "))
+            .setContentTitle(context.getString(R.string.app_name))
+            .setContentText(context.getString(R.string.notif_private_placeholder))
+            .build()
+
+        // Auto-cancel 5 minutes after class start time
+        val timeoutMs = if (isNightBefore) {
+            10 * 60 * 60_000L
+        } else {
+            (classStartMillis + 5 * 60_000L - System.currentTimeMillis()).coerceAtLeast(60_000L)
+        }
+
+        val canFullScreen = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            nm.canUseFullScreenIntent()
+        } else {
+            true
+        }
+
+        val standardTitle = listOfNotNull(timeText, classTitle).joinToString(" · ")
+        val standardText = listOfNotNull(roomText, startsInText, secondary.ifBlank { null }).joinToString(" • ")
+
+        val builder = NotificationCompat.Builder(context, channelId)
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentTitle(standardTitle)
+            .setContentText(standardText)
             .setStyle(NotificationCompat.DecoratedCustomViewStyle())
             .setCustomContentView(collapsed)
             .setCustomBigContentView(expanded)
+            .setWhen(if (!isNightBefore) classStartMillis else System.currentTimeMillis())
+            .setUsesChronometer(!isNightBefore && classStartMillis > System.currentTimeMillis())
+            .setChronometerCountDown(!isNightBefore && classStartMillis > System.currentTimeMillis())
+            .setTimeoutAfter(timeoutMs)
+            .setColor(if (isExam) 0xFFDC2626.toInt() else 0xFF1D4ED8.toInt())
             .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(if (isExam || useFullScreenIntent) NotificationCompat.CATEGORY_ALARM else NotificationCompat.CATEGORY_EVENT)
+            .setVisibility(visibilityConst)
+            .setPublicVersion(publicFallback)
+            .setGroup(GROUP_KEY_CLASSES)
             .setContentIntent(openPending)
-            .setFullScreenIntent(fullScreenPending, false)
+            .setFullScreenIntent(fullScreenPending, useFullScreenIntent && canFullScreen)
             .addAction(0, context.getString(R.string.action_snooze, snoozeMinutes), snoozePending)
             .addAction(0, context.getString(R.string.action_skip_today), skipPending)
             .addAction(0, context.getString(R.string.action_open), openPending)
             .setAutoCancel(true)
 
         nm.notify(notifId, builder.build())
+
+        // Group summary when 2+ active class reminders are visible
+        val activeNonSummary = nm.activeNotifications.count {
+            it.id != SUMMARY_NOTIFICATION_ID && it.notification.group == GROUP_KEY_CLASSES
+        }
+        if (activeNonSummary >= 2) {
+            val summary = NotificationCompat.Builder(context, channelId)
+                .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                .setContentTitle(context.getString(R.string.notif_summary_title, activeNonSummary))
+                .setContentText(standardTitle)
+                .setStyle(NotificationCompat.InboxStyle().addLine(standardTitle))
+                .setGroup(GROUP_KEY_CLASSES)
+                .setGroupSummary(true)
+                .setVisibility(visibilityConst)
+                .setAutoCancel(true)
+                .build()
+            nm.notify(SUMMARY_NOTIFICATION_ID, summary)
+        }
     }
 
     fun formatDigits(text: String, bangla: Boolean): String {

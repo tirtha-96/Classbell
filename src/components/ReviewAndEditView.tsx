@@ -1,8 +1,11 @@
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   AlertTriangle,
   BookOpen,
+  Calendar,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   HelpCircle,
@@ -19,11 +22,16 @@ import type {
   ClassEntry,
   DayCode,
   EntryKind,
+  FieldDisagreement,
   PendingReviewState,
   Routine,
 } from "../types/classbell";
-import { DAY_LABELS, DAYS_ORDER, formatDigits, formatRange, STRINGS, SUBJECT_ACCENTS } from "../utils/i18n";
-import { computeRoutineAnalysis, matchesSectionAndGroup } from "../utils/routineEngine";
+import { DAY_LABELS, DAYS_ORDER, formatDigits, formatRange, STRINGS } from "../utils/i18n";
+import {
+  computeRoutineAnalysis,
+  jsDayToDayCode,
+  matchesSectionAndGroup,
+} from "../utils/routineEngine";
 
 interface ReviewViewProps {
   review: PendingReviewState;
@@ -33,6 +41,17 @@ interface ReviewViewProps {
   onConfirmSave: () => void;
   onCancel: () => void;
   onOpenCrShare: (routine: Routine, entries: ClassEntry[]) => void;
+}
+
+function parse12hToMinutes(timeStr: string): number | null {
+  const m = timeStr.trim().match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+  if (!m) return null;
+  let h = Number(m[1]);
+  const mins = Number(m[2]);
+  const p = m[3]?.toUpperCase();
+  if (p === "PM" && h < 12) h += 12;
+  if (p === "AM" && h === 12) h = 0;
+  return h * 60 + mins;
 }
 
 export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
@@ -46,14 +65,31 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
 }) => {
   const t = STRINGS[language];
   const [showPhoto, setShowPhoto] = useState(false);
+  const [activePhotoPage, setActivePhotoPage] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [editingEntry, setEditingEntry] = useState<ClassEntry | null>(null);
   const [isAddingNew, setIsAddingNew] = useState(false);
   const [showAmberConfirm, setShowAmberConfirm] = useState(false);
-  const [showBreakdown, setShowBreakdown] = useState(true);
+  const [showBreakdown, setShowBreakdown] = useState(false);
+  const [showCertainGroup, setShowCertainGroup] = useState(false);
+  const [certainConfirmed, setCertainConfirmed] = useState(false);
+  const [showPreview7Days, setShowPreview7Days] = useState(false);
 
   const visibleEntries = review.entries.filter((e) =>
-    matchesSectionAndGroup(e, review.selectedSections, review.selectedGroups)
+    matchesSectionAndGroup(e, review.selectedSections, review.selectedGroups, {
+      selectedBatches: review.selectedBatches,
+      selectedShifts: review.selectedShifts,
+      selectedStreams: review.selectedStreams,
+      rollNumber: review.rollNumber,
+    })
+  );
+
+  const blockingEntries = visibleEntries.filter((e) => e.isBlocking || e.timeMissing);
+  const needsCheckEntries = visibleEntries.filter(
+    (e) => !e.isBlocking && !e.timeMissing && (e.needsReview || e.needsConfirmation || (e.fieldDisagreements?.length ?? 0) > 0)
+  );
+  const certainEntries = visibleEntries.filter(
+    (e) => !e.isBlocking && !e.timeMissing && !e.needsReview && !e.needsConfirmation && !(e.fieldDisagreements?.length)
   );
 
   const analysis = computeRoutineAnalysis(visibleEntries);
@@ -73,26 +109,57 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
     return Array.from(out).sort();
   })();
 
+  const perDayCounts = useMemo(() => {
+    const map = new Map<DayCode, number>();
+    for (const d of DAYS_ORDER) map.set(d, 0);
+    for (const e of visibleEntries) {
+      if (e.dayOfWeek) map.set(e.dayOfWeek, (map.get(e.dayOfWeek) ?? 0) + 1);
+    }
+    return DAYS_ORDER.filter((d) => (map.get(d) ?? 0) > 0).map((d) => ({
+      day: d,
+      count: map.get(d) ?? 0,
+    }));
+  }, [visibleEntries]);
+
+  const preview7Days = useMemo(() => {
+    const items: Array<{ dateIso: string; dayCode: DayCode; entry: ClassEntry }> = [];
+    const now = new Date();
+    for (let offset = 0; offset < 7; offset++) {
+      const d = new Date(now);
+      d.setDate(now.getDate() + offset);
+      const dateIso = d.toISOString().slice(0, 10);
+      const dayCode = jsDayToDayCode(d.getDay());
+      const matches = visibleEntries
+        .filter((e) =>
+          e.enabled &&
+          !e.isBlocking &&
+          !e.timeMissing &&
+          (e.kind === "exam" && e.date ? e.date === dateIso : e.dayOfWeek === dayCode)
+        )
+        .sort((a, b) => a.startMinutes - b.startMinutes);
+      for (const entry of matches) {
+        items.push({ dateIso, dayCode, entry });
+      }
+    }
+    return items.slice(0, 20);
+  }, [visibleEntries]);
+
   const activeDaysCount =
     review.type === "exam"
       ? new Set(visibleEntries.map((e) => e.date).filter(Boolean)).size
       : new Set(visibleEntries.map((e) => e.dayOfWeek).filter(Boolean)).size;
 
-  const amberCount = visibleEntries.filter((e) => e.needsReview).length;
-
-  const toggleSection = (sec: string) => {
-    const exists = review.selectedSections.includes(sec);
-    const next = exists
-      ? review.selectedSections.filter((s) => s !== sec)
-      : [...review.selectedSections, sec];
-    onUpdateReview({ ...review, selectedSections: next, selectedGroups: [] });
-  };
-
-  const toggleGroup = (grp: string) => {
-    const current = review.selectedGroups ?? [];
-    const exists = current.includes(grp);
-    const next = exists ? current.filter((g) => g !== grp) : [...current, grp];
-    onUpdateReview({ ...review, selectedGroups: next });
+  const toggleChip = (
+    key: "selectedSections" | "selectedBatches" | "selectedShifts" | "selectedStreams" | "selectedGroups",
+    val: string
+  ) => {
+    const current = (review[key] as string[] | undefined) ?? [];
+    const next = current.includes(val) ? current.filter((v) => v !== val) : [...current, val];
+    onUpdateReview({
+      ...review,
+      [key]: next,
+      ...(key === "selectedSections" ? { selectedGroups: [] } : {}),
+    });
   };
 
   const handleResolveAmbiguousKeep = (entryId: string) => {
@@ -106,6 +173,7 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
               isAmbiguous: false,
               hasAlternative: false,
               needsReview: false,
+              needsConfirmation: false,
               reviewReason: null,
               groupTag: chosenGroup ?? e.groupTag,
             }
@@ -114,14 +182,60 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
     });
   };
 
+  const handlePickDisagreementValue = (
+    entryId: string,
+    disagreement: FieldDisagreement,
+    choice: "read1" | "read2"
+  ) => {
+    const chosen = choice === "read1" ? disagreement.read1 : disagreement.read2;
+    onUpdateReview({
+      ...review,
+      entries: review.entries.map((e) => {
+        if (e.id !== entryId) return e;
+        const next: ClassEntry = { ...e };
+        if (disagreement.field === "dayOfWeek" && chosen) next.dayOfWeek = chosen as DayCode;
+        if (disagreement.field === "date") next.date = chosen;
+        if (disagreement.field === "room") next.room = chosen;
+        if (disagreement.field === "subjectCode") next.subjectCode = chosen;
+        if (disagreement.field === "section") next.section = chosen;
+        if (disagreement.field === "groupTag") next.groupTag = chosen;
+        if (disagreement.field === "startTime" && chosen) {
+          const mins = parse12hToMinutes(chosen);
+          if (mins !== null) next.startMinutes = mins;
+        }
+        if (disagreement.field === "endTime" && chosen) {
+          const mins = parse12hToMinutes(chosen);
+          if (mins !== null) next.endMinutes = mins;
+        }
+        const remaining = (e.fieldDisagreements ?? []).filter((d) => d.field !== disagreement.field);
+        next.fieldDisagreements = remaining;
+        if (remaining.length === 0) {
+          next.needsConfirmation = false;
+          next.needsReview = false;
+          next.reviewReason = null;
+        }
+        return next;
+      }),
+    });
+  };
+
   const handleSaveEntry = (updated: ClassEntry, multiDays?: DayCode[]) => {
+    const cleaned: ClassEntry = {
+      ...updated,
+      timeMissing: false,
+      isBlocking: false,
+      blockingReasons: [],
+      needsConfirmation: false,
+      fieldDisagreements: [],
+      needsReview: false,
+      reviewReason: null,
+    };
+
     if (isAddingNew && multiDays && multiDays.length > 0 && review.type === "weekly") {
       const created = multiDays.map((day, idx) => ({
-        ...updated,
-        id: `${updated.id}-${day}-${idx}`,
+        ...cleaned,
+        id: `${cleaned.id}-${day}-${idx}`,
         dayOfWeek: day,
-        needsReview: false,
-        reviewReason: null,
       }));
       onUpdateReview({
         ...review,
@@ -130,14 +244,12 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
     } else if (isAddingNew) {
       onUpdateReview({
         ...review,
-        entries: [...review.entries, { ...updated, needsReview: false, reviewReason: null }],
+        entries: [...review.entries, cleaned],
       });
     } else {
       onUpdateReview({
         ...review,
-        entries: review.entries.map((e) =>
-          e.id === updated.id ? { ...updated, needsReview: false, reviewReason: null } : e
-        ),
+        entries: review.entries.map((e) => (e.id === cleaned.id ? cleaned : e)),
       });
     }
     setEditingEntry(null);
@@ -165,11 +277,25 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
         sectionsDetected: review.sectionsDetected,
         availableGroups: review.availableGroups,
         selectedGroups: review.selectedGroups ?? [],
+        workingDaysDetected: review.workingDaysDetected,
+        selectedBatches: review.selectedBatches,
+        selectedShifts: review.selectedShifts,
+        selectedStreams: review.selectedStreams,
+        rollNumber: review.rollNumber || null,
         isActive: true,
       },
       entries: visibleEntries.map((e) => ({ ...e, routineId: tempId })),
     };
   };
+
+  const hasFilterPrompt =
+    review.sectionsDetected.length > 1 ||
+    availableGroupsForSelected.length > 0 ||
+    (review.batchesDetected?.length ?? 0) > 1 ||
+    (review.shiftsDetected?.length ?? 0) > 1 ||
+    (review.streamsDetected?.length ?? 0) > 1 ||
+    review.documentType === "seat_plan" ||
+    visibleEntries.some((e) => Boolean(e.rollRange));
 
   return (
     <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden flex flex-col">
@@ -183,6 +309,9 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
           </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400 truncate mt-0.5">
             {review.title}
+            {review.workingDaysDetected?.length
+              ? ` · ${review.workingDaysDetected.map((d) => DAY_LABELS[d].shortEn).join(" / ")}`
+              : ""}
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -190,7 +319,7 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
             <button
               type="button"
               onClick={() => setShowPhoto((p) => !p)}
-              className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+              className={`px-3 py-2 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
                 showPhoto
                   ? "bg-blue-600 text-white"
                   : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700"
@@ -218,15 +347,29 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
           </div>
         )}
 
+        {review.warnings.length > 0 && (
+          <div className="p-3.5 rounded-2xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+            {review.warnings.map((w, i) => (
+              <p key={i}>• {w}</p>
+            ))}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-          <div className={showPhoto && review.photoUrls[0] ? "lg:col-span-7 space-y-4" : "lg:col-span-12 space-y-4"}>
-            {/* Section & Lab Sub-Group Selector */}
-            {(review.sectionsDetected.length > 1 || availableGroupsForSelected.length > 0) && (
+          <div className={showPhoto && review.photoUrls.length > 0 ? "lg:col-span-7 space-y-4" : "lg:col-span-12 space-y-4"}>
+            {/* Step 1: Which part is yours? */}
+            {hasFilterPrompt && (
               <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
+                <p className="text-xs font-bold text-slate-900 dark:text-white">
+                  {language === "bn"
+                    ? "ধাপ ১: আপনার অংশ বেছে নিন (বাকিগুলো স্বয়ংক্রিয়ভাবে বাদ যাবে)"
+                    : "Step 1: Which part is yours?"}
+                </p>
+
                 {review.sectionsDetected.length > 1 && (
-                  <div className="space-y-2">
-                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                      {t.whichSection}
+                  <div className="space-y-1.5">
+                    <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                      {language === "bn" ? "সেকশন / শ্রেণি" : "Section / Class"}
                     </p>
                     <div className="flex flex-wrap gap-2">
                       {review.sectionsDetected.map((sec) => {
@@ -235,7 +378,7 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
                           <button
                             key={sec}
                             type="button"
-                            onClick={() => toggleSection(sec)}
+                            onClick={() => toggleChip("selectedSections", sec)}
                             className={`px-3.5 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
                               selected
                                 ? "bg-blue-600 text-white"
@@ -252,9 +395,9 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
                 )}
 
                 {availableGroupsForSelected.length > 0 && (
-                  <div className="space-y-2 pt-2 border-t border-slate-200/70 dark:border-slate-800">
-                    <p className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                      {language === "bn" ? "আপনার ল্যাব সাব-গ্রুপ কোনটি?" : "Your lab sub-group (optional)"}
+                  <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-slate-800">
+                    <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                      {language === "bn" ? "ল্যাব সাব-গ্রুপ" : "Lab sub-group"}
                     </p>
                     <div className="flex flex-wrap gap-2">
                       {availableGroupsForSelected.map((grp) => {
@@ -263,7 +406,7 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
                           <button
                             key={grp}
                             type="button"
-                            onClick={() => toggleGroup(grp)}
+                            onClick={() => toggleChip("selectedGroups", grp)}
                             className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
                               selected
                                 ? "bg-emerald-600 text-white"
@@ -278,10 +421,109 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
                     </div>
                   </div>
                 )}
+
+                {(review.shiftsDetected?.length ?? 0) > 1 && (
+                  <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-slate-800">
+                    <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                      {language === "bn" ? "শিফট" : "Shift"}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {review.shiftsDetected!.map((sh) => {
+                        const selected = (review.selectedShifts ?? []).includes(sh);
+                        return (
+                          <button
+                            key={sh}
+                            type="button"
+                            onClick={() => toggleChip("selectedShifts", sh)}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
+                              selected
+                                ? "bg-blue-600 text-white"
+                                : "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300"
+                            }`}
+                          >
+                            {selected ? "✓ " : ""}
+                            {sh}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {(review.batchesDetected?.length ?? 0) > 1 && (
+                  <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-slate-800">
+                    <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                      {language === "bn" ? "ব্যাচ" : "Batch"}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {review.batchesDetected!.map((b) => {
+                        const selected = (review.selectedBatches ?? []).includes(b);
+                        return (
+                          <button
+                            key={b}
+                            type="button"
+                            onClick={() => toggleChip("selectedBatches", b)}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
+                              selected
+                                ? "bg-blue-600 text-white"
+                                : "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300"
+                            }`}
+                          >
+                            {selected ? "✓ " : ""}
+                            {b}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {(review.streamsDetected?.length ?? 0) > 1 && (
+                  <div className="space-y-1.5 pt-2 border-t border-slate-200/70 dark:border-slate-800">
+                    <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                      {language === "bn" ? "বিভাগ / স্ট্রিম" : "Stream"}
+                    </p>
+                    <div className="flex flex-wrap gap-2">
+                      {review.streamsDetected!.map((st) => {
+                        const selected = (review.selectedStreams ?? []).includes(st);
+                        return (
+                          <button
+                            key={st}
+                            type="button"
+                            onClick={() => toggleChip("selectedStreams", st)}
+                            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors ${
+                              selected
+                                ? "bg-blue-600 text-white"
+                                : "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300"
+                            }`}
+                          >
+                            {selected ? "✓ " : ""}
+                            {st}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {(review.documentType === "seat_plan" || visibleEntries.some((e) => Boolean(e.rollRange))) && (
+                  <div className="pt-2 border-t border-slate-200/70 dark:border-slate-800">
+                    <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                      {language === "bn" ? "আপনার রোল নম্বর (সিট প্ল্যানের জন্য)" : "Your roll number (for seat plan filtering)"}
+                    </label>
+                    <input
+                      type="text"
+                      value={review.rollNumber ?? ""}
+                      onChange={(e) => onUpdateReview({ ...review, rollNumber: e.target.value })}
+                      placeholder="e.g. 200145"
+                      className="mt-1 w-full sm:w-64 h-9 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs text-slate-900 dark:text-white tabular-nums"
+                    />
+                  </div>
+                )}
               </div>
             )}
 
-            {/* Credit Hours & Alternatives Analysis Results */}
+            {/* Sanity check summary: Per-day counts + Weekly total hours + Credit hours */}
             {visibleEntries.length > 0 && (
               <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-3">
                 <div className="flex items-center justify-between gap-2">
@@ -289,8 +531,8 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
                     <BookOpen className="w-4 h-4 text-blue-600 dark:text-blue-400 shrink-0" />
                     <h3 className="text-xs font-bold text-slate-900 dark:text-white">
                       {language === "bn"
-                        ? "ক্রেডিট ও বিকল্প বিশ্লেষণ"
-                        : "Credit hours & alternatives analysis"}
+                        ? "সাপ্তাহিক সারসংক্ষেপ ও ক্রেডিট বিশ্লেষণ"
+                        : "Weekly sanity check & credit summary"}
                     </h3>
                   </div>
                   <button
@@ -301,10 +543,10 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
                     <span>
                       {showBreakdown
                         ? language === "bn"
-                          ? "সংক্ষেপে দেখুন"
+                          ? "সংক্ষেপে"
                           : "Hide details"
                         : language === "bn"
-                        ? "বিস্তারিত দেখুন"
+                        ? "কোর্স তালিকা"
                         : "Course breakdown"}
                     </span>
                     {showBreakdown ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
@@ -320,24 +562,24 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
                       {analysis.hasCreditData && analysis.totalCreditHours !== null
                         ? `${formatDigits(analysis.totalCreditHours, banglaDigits)} Cr`
                         : language === "bn"
-                        ? "ছবিতে নেই"
-                        : "Not in routine"}
+                        ? "উল্লেখ নেই"
+                        : "Not listed"}
                     </p>
                   </div>
 
                   <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {language === "bn" ? "সাপ্তাহিক সময়" : "Weekly load"}
+                      {language === "bn" ? "সাপ্তাহিক সময়" : "Weekly hours"}
                     </p>
                     <p className="mt-0.5 text-sm font-extrabold text-slate-900 dark:text-white tabular-nums">
                       {formatDigits(analysis.totalWeeklyHours, banglaDigits)}{" "}
-                      {language === "bn" ? "ঘণ্টা/সপ্তাহ" : "hrs/wk"}
+                      {language === "bn" ? "ঘণ্টা" : "hrs/wk"}
                     </p>
                   </div>
 
                   <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {language === "bn" ? "কোর্স ও ল্যাব" : "Sessions"}
+                      {language === "bn" ? "সেশন" : "Sessions"}
                     </p>
                     <p className="mt-0.5 text-sm font-extrabold text-slate-900 dark:text-white tabular-nums">
                       {formatDigits(analysis.theoryCount, banglaDigits)} Theory ·{" "}
@@ -347,43 +589,26 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
 
                   <div className="p-3 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
                     <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                      {language === "bn" ? "বিকল্প / ইলেকটিভ" : "Alternatives"}
+                      {language === "bn" ? "বিকল্প / পাক্ষিক" : "Bi-weekly / Alt"}
                     </p>
                     <p className="mt-0.5 text-sm font-extrabold text-slate-900 dark:text-white tabular-nums">
-                      {analysis.alternatives.length > 0
-                        ? `${formatDigits(analysis.alternatives.length, banglaDigits)} ${
-                            language === "bn" ? "টি পাওয়া গেছে" : "detected"
-                          }`
-                        : language === "bn"
-                        ? "নেই"
-                        : "None found"}
+                      {formatDigits(analysis.biweeklyCount + analysis.alternatives.length, banglaDigits)}
                     </p>
                   </div>
                 </div>
 
-                {analysis.alternatives.length > 0 && (
-                  <div className="p-3 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 space-y-1.5">
-                    <p className="text-[11px] font-bold text-amber-900 dark:text-amber-200">
-                      {language === "bn"
-                        ? "বিকল্প কোর্স / সময়সূচি পাওয়া গেছে — আপনারটি রাখুন:"
-                        : "Alternatives detected in this routine — keep your option or drop the other:"}
-                    </p>
-                    <div className="space-y-1">
-                      {analysis.alternatives.map((alt) => (
-                        <p key={alt.id} className="text-[11px] text-amber-800 dark:text-amber-300 tabular-nums">
-                          {alt.dayOfWeek
-                            ? language === "bn"
-                              ? DAY_LABELS[alt.dayOfWeek].shortBn
-                              : DAY_LABELS[alt.dayOfWeek].shortEn
-                            : alt.date ?? ""}{" "}
-                          · {formatRange(alt.startMinutes, alt.endMinutes, language, banglaDigits)} ·{" "}
-                          <span className="font-semibold">{alt.primaryCourse}</span>
-                          {alt.options.length > 0 ? ` (Alt: ${alt.options.join(", ")})` : ""}
-                          {alt.label ? ` — ${alt.label}` : ""}
-                        </p>
-                      ))}
-                    </div>
-                  </div>
+                {perDayCounts.length > 0 && (
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      {language === "bn" ? "প্রতিদিনের ক্লাস: " : "Per-day counts: "}
+                    </span>
+                    {perDayCounts
+                      .map(
+                        ({ day, count }) =>
+                          `${language === "bn" ? DAY_LABELS[day].shortBn : DAY_LABELS[day].shortEn} ${formatDigits(count, banglaDigits)}`
+                      )
+                      .join(" · ")}
+                  </p>
                 )}
 
                 {showBreakdown && analysis.courses.length > 0 && (
@@ -398,15 +623,10 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
                             {course.courseCode ? `${course.courseCode} · ${course.courseTitle}` : course.courseTitle}
                           </p>
                           <p className="text-slate-500 dark:text-slate-400 tabular-nums">
-                            {course.kind === "lab"
-                              ? "Lab"
-                              : course.kind === "exam"
-                              ? "Exam"
-                              : "Theory"}{" "}
-                            · {formatDigits(course.sessionsPerWeek, banglaDigits)}x/wk ·{" "}
+                            {course.kind === "lab" ? "Lab" : course.kind === "exam" ? "Exam" : "Theory"} ·{" "}
+                            {formatDigits(course.sessionsPerWeek, banglaDigits)}x/wk ·{" "}
                             {formatDigits(course.weeklyHours, banglaDigits)} hrs
                             {course.isBiweekly ? " · Bi-weekly" : ""}
-                            {course.hasAlternative ? ` · ${course.alternativeLabel || "Alt"}` : ""}
                           </p>
                         </div>
                         <span className="font-extrabold text-blue-600 dark:text-blue-400 shrink-0 tabular-nums">
@@ -421,7 +641,241 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
               </div>
             )}
 
-            {/* 1-Tap CR Routine Share Banner right on Review */}
+            {/* Tier 1: Missing Info (Red - Blocking) */}
+            {blockingEntries.length > 0 && (
+              <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/30 border border-rose-300 dark:border-rose-800 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-rose-800 dark:text-rose-200">
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <h3 className="text-xs font-bold">
+                      {language === "bn"
+                        ? `তথ্য অসম্পূর্ণ (${formatDigits(blockingEntries.length, banglaDigits)}) — ঠিক না করলে সেভ হবে না`
+                        : `Missing info (${blockingEntries.length}) — fix or delete before activating`}
+                    </h3>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {blockingEntries.map((entry) => (
+                    <ReviewCard
+                      key={entry.id}
+                      entry={entry}
+                      tier="blocking"
+                      photoUrl={review.photoUrls[entry.pageIndex ?? 0] ?? review.photoUrls[0]}
+                      language={language}
+                      banglaDigits={banglaDigits}
+                      onOpenFullPhoto={() => {
+                        setActivePhotoPage(entry.pageIndex ?? 0);
+                        setShowPhoto(true);
+                      }}
+                      onPickDisagreement={handlePickDisagreementValue}
+                      onKeepAmbiguous={() => handleResolveAmbiguousKeep(entry.id)}
+                      onDropAmbiguous={() => handleDeleteEntry(entry.id)}
+                      onClick={() => {
+                        setIsAddingNew(false);
+                        setEditingEntry(entry);
+                      }}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Tier 2: Needs Check (Amber - Open) */}
+            {needsCheckEntries.length > 0 && (
+              <div className="p-4 rounded-2xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-300 dark:border-amber-800 space-y-3">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
+                    <AlertTriangle className="w-4 h-4 shrink-0" />
+                    <h3 className="text-xs font-bold">
+                      {language === "bn"
+                        ? `যাচাই প্রয়োজন (${formatDigits(needsCheckEntries.length, banglaDigits)})`
+                        : `Needs check (${needsCheckEntries.length})`}
+                    </h3>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {needsCheckEntries.map((entry) => (
+                    <ReviewCard
+                      key={entry.id}
+                      entry={entry}
+                      tier="amber"
+                      photoUrl={review.photoUrls[entry.pageIndex ?? 0] ?? review.photoUrls[0]}
+                      language={language}
+                      banglaDigits={banglaDigits}
+                      onOpenFullPhoto={() => {
+                        setActivePhotoPage(entry.pageIndex ?? 0);
+                        setShowPhoto(true);
+                      }}
+                      onPickDisagreement={handlePickDisagreementValue}
+                      onKeepAmbiguous={() => handleResolveAmbiguousKeep(entry.id)}
+                      onDropAmbiguous={() => handleDeleteEntry(entry.id)}
+                      onClick={() => {
+                        setIsAddingNew(false);
+                        setEditingEntry(entry);
+                      }}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Tier 3: Certain (Collapsed by default with 1-tap Confirm all certain) */}
+            {certainEntries.length > 0 && (
+              <div className="rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 overflow-hidden">
+                <div className="px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowCertainGroup((v) => !v)}
+                    className="flex items-center gap-2 text-left text-xs font-bold text-slate-900 dark:text-white"
+                  >
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>
+                      {language === "bn"
+                        ? `নিশ্চিত ক্লাস (${formatDigits(certainEntries.length, banglaDigits)})`
+                        : `Certain entries (${certainEntries.length})`}
+                    </span>
+                    {showCertainGroup ? (
+                      <ChevronUp className="w-4 h-4 text-slate-400" />
+                    ) : (
+                      <ChevronDown className="w-4 h-4 text-slate-400" />
+                    )}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCertainConfirmed(true);
+                      setShowCertainGroup(false);
+                    }}
+                    className={`px-3 py-1.5 rounded-xl text-[11px] font-semibold transition-colors ${
+                      certainConfirmed
+                        ? "bg-emerald-600 text-white"
+                        : "bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-50"
+                    }`}
+                  >
+                    {certainConfirmed
+                      ? language === "bn"
+                        ? "✓ সব নিশ্চিত করা হয়েছে"
+                        : "✓ All certain confirmed"
+                      : language === "bn"
+                      ? "সব নিশ্চিত করুন"
+                      : "Confirm all certain"}
+                  </button>
+                </div>
+
+                {showCertainGroup && (
+                  <div className="p-4 pt-1 border-t border-slate-200 dark:border-slate-800">
+                    {review.type === "exam" ? (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {certainEntries.map((entry) => (
+                          <ReviewCard
+                            key={entry.id}
+                            entry={entry}
+                            tier="certain"
+                            language={language}
+                            banglaDigits={banglaDigits}
+                            onClick={() => {
+                              setIsAddingNew(false);
+                              setEditingEntry(entry);
+                            }}
+                          />
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {DAYS_ORDER.map((day) => {
+                          const dayItems = certainEntries
+                            .filter((e) => e.dayOfWeek === day)
+                            .sort((a, b) => a.startMinutes - b.startMinutes);
+                          if (dayItems.length === 0) return null;
+                          return (
+                            <div
+                              key={day}
+                              className="space-y-2 p-3 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                            >
+                              <div className="flex items-center justify-between px-1 pb-1 border-b border-slate-100 dark:border-slate-800">
+                                <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
+                                  {language === "bn" ? DAY_LABELS[day].bn : DAY_LABELS[day].en}
+                                </span>
+                                <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                                  {formatDigits(dayItems.length, banglaDigits)}
+                                </span>
+                              </div>
+                              <div className="space-y-2">
+                                {dayItems.map((entry) => (
+                                  <ReviewCard
+                                    key={entry.id}
+                                    entry={entry}
+                                    tier="certain"
+                                    language={language}
+                                    banglaDigits={banglaDigits}
+                                    onClick={() => {
+                                      setIsAddingNew(false);
+                                      setEditingEntry(entry);
+                                    }}
+                                  />
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Next 7 Days Reminder Preview before activation */}
+            {visibleEntries.length > 0 && (
+              <div className="rounded-2xl border border-slate-200 dark:border-slate-800 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowPreview7Days((v) => !v)}
+                  className="w-full px-4 py-3 bg-white dark:bg-slate-900 flex items-center justify-between text-xs font-semibold text-slate-800 dark:text-slate-200"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <Calendar className="w-4 h-4 text-blue-600" />
+                    {language === "bn"
+                      ? `আগামী ৭ দিনের রিমাইন্ডার প্রিভিউ (${formatDigits(preview7Days.length, banglaDigits)})`
+                      : `Preview next 7 days of reminders (${preview7Days.length})`}
+                  </span>
+                  {showPreview7Days ? <ChevronUp className="w-4 h-4" /> : <ChevronDown className="w-4 h-4" />}
+                </button>
+                {showPreview7Days && (
+                  <div className="p-4 pt-2 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 space-y-1.5 max-h-60 overflow-y-auto">
+                    {preview7Days.length === 0 ? (
+                      <p className="text-xs text-slate-500">
+                        {language === "bn" ? "কোনো সক্রিয় রিমাইন্ডার পাওয়া যায়নি" : "No valid reminders in the next 7 days yet."}
+                      </p>
+                    ) : (
+                      preview7Days.map(({ dateIso, dayCode, entry }, i) => (
+                        <div
+                          key={`${entry.id}-${dateIso}-${i}`}
+                          className="flex items-center justify-between gap-3 text-[11px] py-1.5 border-b border-slate-200/60 dark:border-slate-800/60 last:border-0"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-bold text-slate-900 dark:text-white">
+                              {entry.subjectName}
+                            </span>
+                            <span className="text-slate-500 dark:text-slate-400">
+                              {" · "}
+                              {language === "bn" ? DAY_LABELS[dayCode].shortBn : DAY_LABELS[dayCode].shortEn} ({dateIso})
+                            </span>
+                          </div>
+                          <span className="shrink-0 font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
+                            {formatRange(entry.startMinutes, entry.endMinutes, language, banglaDigits)}
+                            {entry.room ? ` · ${entry.room}` : ""}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* 1-Tap CR Routine Share Banner */}
             <button
               type="button"
               onClick={() => {
@@ -442,87 +896,6 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
               </div>
               <Share2 className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0" />
             </button>
-
-            {/* Weekly Grid or Exam List */}
-            {review.type === "exam" ? (
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {visibleEntries.map((entry) => (
-                  <ReviewCard
-                    key={entry.id}
-                    entry={entry}
-                    language={language}
-                    banglaDigits={banglaDigits}
-                    onKeepAmbiguous={() => handleResolveAmbiguousKeep(entry.id)}
-                    onDropAmbiguous={() => handleDeleteEntry(entry.id)}
-                    onClick={() => {
-                      setIsAddingNew(false);
-                      setEditingEntry(entry);
-                    }}
-                  />
-                ))}
-              </div>
-            ) : (
-              <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
-                {DAYS_ORDER.map((day) => {
-                  const dayItems = visibleEntries
-                    .filter((e) => e.dayOfWeek === day)
-                    .sort((a, b) => a.startMinutes - b.startMinutes);
-                  if (dayItems.length === 0) return null;
-                  return (
-                    <div key={day} className="space-y-2 p-3.5 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-                      <div className="flex items-center justify-between px-1 pb-1 border-b border-slate-200 dark:border-slate-800">
-                        <span className="text-xs font-bold text-slate-800 dark:text-slate-200">
-                          {language === "bn" ? DAY_LABELS[day].bn : DAY_LABELS[day].en}
-                        </span>
-                        <span className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
-                          {formatDigits(dayItems.length, banglaDigits)}
-                        </span>
-                      </div>
-                      <div className="space-y-2">
-                        {dayItems.map((entry) => (
-                          <ReviewCard
-                            key={entry.id}
-                            entry={entry}
-                            language={language}
-                            banglaDigits={banglaDigits}
-                            onKeepAmbiguous={() => handleResolveAmbiguousKeep(entry.id)}
-                            onDropAmbiguous={() => handleDeleteEntry(entry.id)}
-                            onClick={() => {
-                              setIsAddingNew(false);
-                              setEditingEntry(entry);
-                            }}
-                          />
-                        ))}
-                      </div>
-                    </div>
-                  );
-                })}
-
-                {visibleEntries.some((e) => !e.dayOfWeek) && (
-                  <div className="space-y-2 p-3.5 rounded-2xl bg-amber-50/50 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800">
-                    <span className="text-xs font-bold text-amber-700 dark:text-amber-400 px-1">
-                      {language === "bn" ? "দিন নির্ধারিত হয়নি" : "Unassigned day"}
-                    </span>
-                    {visibleEntries
-                      .filter((e) => !e.dayOfWeek)
-                      .map((entry) => (
-                        <ReviewCard
-                          key={entry.id}
-                          entry={entry}
-                          language={language}
-                          banglaDigits={banglaDigits}
-                          onKeepAmbiguous={() => handleResolveAmbiguousKeep(entry.id)}
-                          onDropAmbiguous={() => handleDeleteEntry(entry.id)}
-                          onClick={() => {
-                            setIsAddingNew(false);
-                            setEditingEntry(entry);
-                          }}
-                        />
-                      ))}
-                  </div>
-                )}
-              </div>
-            )}
 
             <button
               type="button"
@@ -556,11 +929,27 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
           </div>
 
           {/* Original Photo Zoom Panel */}
-          {showPhoto && review.photoUrls[0] && (
+          {showPhoto && review.photoUrls.length > 0 && (
             <div className="lg:col-span-5 rounded-2xl bg-slate-900 border border-slate-700 overflow-hidden sticky top-20">
               <div className="flex items-center justify-between px-4 py-2.5 bg-slate-800 text-white text-xs">
-                <span>{language === "bn" ? "মূল রুটিন ছবি" : "Original routine photo"}</span>
+                <span>
+                  {language === "bn" ? "মূল রুটিন ছবি" : "Original routine photo"}
+                  {review.photoUrls.length > 1 ? ` (${activePhotoPage + 1}/${review.photoUrls.length})` : ""}
+                </span>
                 <div className="flex items-center gap-1.5">
+                  {review.photoUrls.length > 1 &&
+                    review.photoUrls.map((_, pIdx) => (
+                      <button
+                        key={pIdx}
+                        type="button"
+                        onClick={() => setActivePhotoPage(pIdx)}
+                        className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                          activePhotoPage === pIdx ? "bg-blue-600" : "bg-slate-700"
+                        }`}
+                      >
+                        P{pIdx + 1}
+                      </button>
+                    ))}
                   <button
                     type="button"
                     onClick={() => setZoom((z) => Math.max(1, Number((z - 0.35).toFixed(2))))}
@@ -582,7 +971,7 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
               </div>
               <div className="max-h-[480px] overflow-auto p-3 flex justify-center">
                 <img
-                  src={review.photoUrls[0]}
+                  src={review.photoUrls[activePhotoPage] ?? review.photoUrls[0]}
                   alt="Uploaded routine"
                   referrerPolicy="no-referrer"
                   style={{ transform: `scale(${zoom})`, transformOrigin: "top center" }}
@@ -597,13 +986,22 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
       {/* Footer CTA */}
       <div className="px-6 py-4 bg-slate-50 dark:bg-slate-950 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
         <div className="flex-1 min-w-[220px]">
-          {amberCount > 0 ? (
+          {blockingEntries.length > 0 ? (
+            <p className="text-xs text-rose-700 dark:text-rose-400 font-semibold flex items-center gap-1.5">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>
+                {language === "bn"
+                  ? `${formatDigits(blockingEntries.length, banglaDigits)}টি লাল অসম্পূর্ণ ক্লাস ঠিক করুন বা মুছুন`
+                  : `${blockingEntries.length} blocking red item(s) missing day/date or start time`}
+              </span>
+            </p>
+          ) : needsCheckEntries.length > 0 ? (
             <p className="text-xs text-amber-700 dark:text-amber-400 flex items-center gap-1.5">
               <AlertTriangle className="w-4 h-4 shrink-0" />
               <span>
                 {language === "bn"
-                  ? `${formatDigits(amberCount, banglaDigits)}টি ক্লাস যাচাই প্রয়োজন (কার্ডে ট্যাপ করে ঠিক করুন)`
-                  : `${amberCount} item(s) highlighted in amber — tap any card to edit or save anyway`}
+                  ? `${formatDigits(needsCheckEntries.length, banglaDigits)}টি ক্লাস যাচাই প্রয়োজন (কার্ডে ট্যাপ করে ঠিক করুন)`
+                  : `${needsCheckEntries.length} amber item(s) to double-check — tap any card to edit`}
               </span>
             </p>
           ) : (
@@ -627,8 +1025,9 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
             </button>
             <button
               type="button"
+              disabled={blockingEntries.length > 0}
               onClick={onConfirmSave}
-              className="px-5 py-2.5 rounded-2xl bg-blue-600 text-white text-xs font-bold"
+              className="px-5 py-2.5 rounded-2xl bg-blue-600 disabled:opacity-40 text-white text-xs font-bold"
             >
               {language === "bn" ? "তবুও সেভ করুন" : "Save anyway"}
             </button>
@@ -636,9 +1035,9 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
         ) : (
           <button
             type="button"
-            disabled={visibleEntries.length === 0}
+            disabled={visibleEntries.length === 0 || blockingEntries.length > 0}
             onClick={() => {
-              if (amberCount > 0) {
+              if (needsCheckEntries.length > 0) {
                 setShowAmberConfirm(true);
               } else {
                 onConfirmSave();
@@ -672,43 +1071,123 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
   );
 };
 
+const Box2dCropPreview: React.FC<{
+  photoUrl: string;
+  box2d: number[];
+  onFallbackFullPhoto?: () => void;
+}> = ({ photoUrl, box2d, onFallbackFullPhoto }) => {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    if (!photoUrl || box2d.length !== 4) return;
+    let active = true;
+    const img = new Image();
+    img.onload = () => {
+      if (!active || !canvasRef.current) return;
+      const [ymin, xmin, ymax, xmax] = box2d;
+      const pad = 25;
+      const sy = Math.max(0, ((ymin - pad) / 1000) * img.height);
+      const sx = Math.max(0, ((xmin - pad) / 1000) * img.width);
+      const sw = Math.min(img.width - sx, Math.max(40, ((xmax - xmin + pad * 2) / 1000) * img.width));
+      const sh = Math.min(img.height - sy, Math.max(30, ((ymax - ymin + pad * 2) / 1000) * img.height));
+
+      const canvas = canvasRef.current;
+      canvas.width = Math.min(600, Math.round(sw));
+      canvas.height = Math.max(60, Math.round((canvas.width * sh) / sw));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.drawImage(img, sx, sy, sw, sh, 0, 0, canvas.width, canvas.height);
+    };
+    img.onerror = () => {
+      if (active) setFailed(true);
+    };
+    img.src = photoUrl;
+    return () => {
+      active = false;
+    };
+  }, [photoUrl, box2d]);
+
+  if (failed) {
+    return onFallbackFullPhoto ? (
+      <button
+        type="button"
+        onClick={onFallbackFullPhoto}
+        className="text-[11px] font-semibold text-blue-600 underline"
+      >
+        Open original photo
+      </button>
+    ) : null;
+  }
+
+  return (
+    <div className="mt-2 rounded-xl overflow-hidden border border-slate-200 dark:border-slate-700 bg-white">
+      <canvas ref={canvasRef} className="w-full h-auto block" />
+    </div>
+  );
+};
+
 const ReviewCard: React.FC<{
   entry: ClassEntry;
+  tier: "blocking" | "amber" | "certain";
+  photoUrl?: string;
   language: AppLanguage;
   banglaDigits: boolean;
+  onOpenFullPhoto?: () => void;
+  onPickDisagreement?: (entryId: string, d: FieldDisagreement, choice: "read1" | "read2") => void;
   onKeepAmbiguous?: () => void;
   onDropAmbiguous?: () => void;
   onClick: () => void;
-}> = ({ entry, language, banglaDigits, onKeepAmbiguous, onDropAmbiguous, onClick }) => {
-  const accent = SUBJECT_ACCENTS[entry.colorSeed % SUBJECT_ACCENTS.length];
+}> = ({
+  entry,
+  tier,
+  photoUrl,
+  language,
+  banglaDigits,
+  onOpenFullPhoto,
+  onPickDisagreement,
+  onKeepAmbiguous,
+  onDropAmbiguous,
+  onClick,
+}) => {
+  const cardColors =
+    tier === "blocking"
+      ? "bg-white dark:bg-slate-900 border-rose-300 dark:border-rose-700"
+      : tier === "amber"
+      ? "bg-white dark:bg-slate-900 border-amber-300 dark:border-amber-700"
+      : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 hover:border-blue-400";
+
   return (
-    <div
-      className={`w-full text-left p-3 rounded-2xl border transition-colors ${
-        entry.needsReview
-          ? "bg-amber-50/90 dark:bg-amber-950/30 border-amber-300 dark:border-amber-700"
-          : "bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 hover:border-blue-400"
-      }`}
-    >
+    <div className={`w-full text-left p-3 rounded-2xl border transition-colors ${cardColors}`}>
       <button type="button" onClick={onClick} className="w-full text-left">
         <div className="flex items-start justify-between gap-2">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
-              <span className={`w-2 h-2 rounded-full shrink-0 ${accent.bg}`} />
               <p className="text-xs font-bold text-slate-900 dark:text-white truncate">
                 {entry.subjectName || (language === "bn" ? "নামহীন ক্লাস" : "Untitled class")}
               </p>
-              {entry.needsReview && (
-                <HelpCircle className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+              {tier !== "certain" && (
+                <HelpCircle
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    tier === "blocking" ? "text-rose-600" : "text-amber-600 dark:text-amber-400"
+                  }`}
+                />
               )}
             </div>
             <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
-              {formatRange(entry.startMinutes, entry.endMinutes, language, banglaDigits)}
+              {entry.timeMissing
+                ? language === "bn"
+                  ? "সময় নেই"
+                  : "Time missing"
+                : formatRange(entry.startMinutes, entry.endMinutes, language, banglaDigits)}
               {entry.section ? ` · Sec ${entry.section}` : ""}
               {entry.groupTag ? ` · ${entry.groupTag}` : ""}
+              {entry.shift ? ` · ${entry.shift}` : ""}
+              {entry.rollRange ? ` · Roll ${entry.rollRange}` : ""}
               {typeof entry.creditHours === "number" && entry.creditHours > 0
                 ? ` · ${formatDigits(entry.creditHours, banglaDigits)} Cr`
                 : ""}
-              {entry.isBiweekly ? ` · ${language === "bn" ? "পাক্ষিক (Bi-weekly)" : "Bi-weekly"}` : ""}
+              {entry.isBiweekly ? ` · ${language === "bn" ? "পাক্ষিক" : "Bi-weekly"}` : ""}
               {entry.date ? ` · ${entry.date}` : ""}
             </p>
             {(entry.hasAlternative || (entry.alternatives && entry.alternatives.length > 0)) && (
@@ -717,19 +1196,72 @@ const ReviewCard: React.FC<{
                 {entry.alternatives?.length ? `: ${entry.alternatives.join(", ")}` : ""}
               </p>
             )}
-            {entry.needsReview && entry.reviewReason && (
-              <p className="mt-1 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+            {tier !== "certain" && entry.reviewReason && (
+              <p
+                className={`mt-1 text-[11px] font-medium ${
+                  tier === "blocking"
+                    ? "text-rose-700 dark:text-rose-400"
+                    : "text-amber-800 dark:text-amber-300"
+                }`}
+              >
                 {entry.reviewReason}
               </p>
             )}
           </div>
           {entry.room && (
-            <span className="px-2 py-0.5 rounded-lg bg-slate-900 dark:bg-slate-800 text-white text-[11px] font-bold shrink-0 tabular-nums">
+            <span className="text-xs font-extrabold text-slate-900 dark:text-white shrink-0 tabular-nums">
               {formatDigits(entry.room, banglaDigits)}
             </span>
           )}
         </div>
       </button>
+
+      {/* Source crop preview for flagged entries when box_2d is present */}
+      {tier !== "certain" && photoUrl && entry.box2d && entry.box2d.length === 4 && (
+        <Box2dCropPreview
+          photoUrl={photoUrl}
+          box2d={entry.box2d}
+          onFallbackFullPhoto={onOpenFullPhoto}
+        />
+      )}
+      {tier !== "certain" && photoUrl && (!entry.box2d || entry.box2d.length !== 4) && onOpenFullPhoto && (
+        <button
+          type="button"
+          onClick={onOpenFullPhoto}
+          className="mt-1.5 text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline"
+        >
+          {language === "bn" ? "মূল ছবিতে দেখুন" : "View in original photo"}
+        </button>
+      )}
+
+      {/* Call 1 vs Call 2 Disagreement Picker */}
+      {entry.fieldDisagreements && entry.fieldDisagreements.length > 0 && onPickDisagreement && (
+        <div className="mt-2 pt-2 border-t border-amber-200/80 dark:border-amber-800/60 space-y-2">
+          {entry.fieldDisagreements.map((d) => (
+            <div key={d.field} className="space-y-1">
+              <p className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                {d.field}: Read 1 "{d.read1 ?? "—"}" vs Read 2 "{d.read2 ?? "—"}" — which is right?
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => onPickDisagreement(entry.id, d, "read1")}
+                  className="flex-1 py-1 px-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-blue-600 hover:text-white text-[11px] font-semibold"
+                >
+                  Use "{d.read1 ?? "—"}"
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onPickDisagreement(entry.id, d, "read2")}
+                  className="flex-1 py-1 px-2 rounded-lg bg-slate-100 dark:bg-slate-800 hover:bg-blue-600 hover:text-white text-[11px] font-semibold"
+                >
+                  Use "{d.read2 ?? "—"}"
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
 
       {(entry.isAmbiguous || entry.hasAlternative) && onKeepAmbiguous && onDropAmbiguous && (
         <div className="mt-2 pt-2 border-t border-amber-200/80 dark:border-amber-800/60 flex items-center gap-2">

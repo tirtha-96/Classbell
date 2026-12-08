@@ -1,0 +1,360 @@
+{
+  "timeVectors": [
+    { "label": "Bangla colon range start", "input": "৯:৩০", "expectedMinutes": 570 },
+    { "label": "Bangla colon range end", "input": "১০:৪৫", "expectedMinutes": 645 },
+    { "label": "Dot separator start", "input": "9.30", "expectedMinutes": 570 },
+    { "label": "Dot separator end", "input": "10.45", "expectedMinutes": 645 },
+    { "label": "Noon hour", "input": "12:00", "expectedMinutes": 720 },
+    { "label": "Unmarked afternoon hour 01:30", "input": "01:30", "expectedMinutes": 810 },
+    { "label": "Hour-only AM", "input": "10 AM", "expectedMinutes": 600 },
+    { "label": "Hour-only PM", "input": "1 PM", "expectedMinutes": 780 },
+    { "label": "Bangla shokal 10ta", "input": "সকাল ১০টা", "expectedMinutes": 600 },
+    { "label": "Bangla dupur 2ta", "input": "দুপুর ২টা", "expectedMinutes": 840 },
+    { "label": "Lab start 11:00", "input": "11:00", "expectedMinutes": 660 },
+    { "label": "Lab end 1:30", "input": "1:30", "expectedMinutes": 810 }
+  ],
+  "dayVectors": [
+    { "label": "ST with time", "input": "ST 08:00AM-09:20AM", "expectedDays": ["SUN", "TUE"] },
+    { "label": "MW with time", "input": "MW 2:00-3:20", "expectedDays": ["MON", "WED"] },
+    { "label": "RA with time", "input": "RA 11:00-12:20", "expectedDays": ["THU", "SAT"] },
+    { "label": "Bangla date with weekday in parens", "input": "১৫/১২/২০২৬ (মঙ্গলবার)", "expectedDays": ["TUE"] },
+    { "label": "Bangla Saturday header", "input": "শনিবার", "expectedDays": ["SAT"] },
+    { "label": "Bangla Thursday abbr", "input": "বৃহঃ", "expectedDays": ["THU"] },
+    { "label": "Do not expand course code CSE 101", "input": "CSE 101", "expectedDays": [] },
+    { "label": "Do not expand word ART 102", "input": "ART 102", "expectedDays": [] },
+    { "label": "Standalone S", "input": "S", "expectedDays": ["SUN"] },
+    { "label": "Standalone R", "input": "R", "expectedDays": ["THU"] },
+    { "label": "Standalone A", "input": "A", "expectedDays": ["SAT"] }
+  ],
+  "routineVectors": [
+    {
+      "name": "bangla_time_and_dot_ranges",
+      "routine": {
+        "documentType": "weekly_class_routine",
+        "entries": [
+          {
+            "kind": "class",
+            "dayOfWeek": "রবিবার",
+            "startTime": "৯:৩০",
+            "endTime": "১০:৪৫",
+            "subjectName": "বাংলা",
+            "room": "১০২",
+            "confidence": 0.94,
+            "needsReview": false
+          },
+          {
+            "kind": "class",
+            "dayOfWeek": "Monday",
+            "startTime": "9.30",
+            "endTime": "10.45",
+            "subjectName": "English",
+            "room": "204",
+            "confidence": 0.94,
+            "needsReview": false
+          }
+        ]
+      },
+      "expect": {
+        "entryCount": 2,
+        "blockingCount": 0,
+        "flaggedCount": 0,
+        "workingDays": ["SUN", "MON"],
+        "firstStartMinutes": 570,
+        "firstEndMinutes": 645
+      }
+    },
+    {
+      "name": "noon_to_afternoon_and_10am_to_1pm",
+      "routine": {
+        "documentType": "weekly_class_routine",
+        "entries": [
+          {
+            "kind": "class",
+            "dayOfWeek": "SUN",
+            "startTime": "10 AM",
+            "endTime": "1 PM",
+            "subjectName": "Physics Lab",
+            "room": "Lab 1",
+            "confidence": 0.92,
+            "needsReview": false
+          },
+          {
+            "kind": "class",
+            "dayOfWeek": "MON",
+            "startTime": "12:00",
+            "endTime": "01:30",
+            "subjectName": "Chemistry",
+            "room": "Room 301",
+            "confidence": 0.92,
+            "needsReview": false
+          }
+        ]
+      },
+      "expect": {
+        "entryCount": 2,
+        "blockingCount": 0,
+        "flaggedCount": 0,
+        "firstStartMinutes": 600,
+        "firstEndMinutes": 780,
+        "secondStartMinutes": 720,
+        "secondEndMinutes": 810
+      }
+    },
+    {
+      "name": "evening_sequence_630_after_500",
+      "routine": {
+        "documentType": "weekly_class_routine",
+        "title": "Evening MBA Routine",
+        "entries": [
+          {
+            "kind": "class",
+            "dayOfWeek": "FRI",
+            "startTime": "5:00",
+            "endTime": "6:20",
+            "subjectName": "Corporate Finance",
+            "room": "501",
+            "confidence": 0.9,
+            "needsReview": false
+          },
+          {
+            "kind": "class",
+            "dayOfWeek": "FRI",
+            "startTime": "6:30",
+            "endTime": "9:30",
+            "subjectName": "Strategic Management",
+            "room": "502",
+            "confidence": 0.9,
+            "needsReview": false
+          }
+        ]
+      },
+      "expect": {
+        "entryCount": 2,
+        "blockingCount": 0,
+        "flaggedCount": 0,
+        "firstStartMinutes": 1020,
+        "secondStartMinutes": 1110,
+        "secondEndMinutes": 1290
+      }
+    },
+    {
+      "name": "university_shorthand_st_mw_ra_expansion",
+      "routine": {
+        "documentType": "weekly_class_routine",
+        "entries": [
+          {
+            "kind": "class",
+            "dayOfWeek": "ST",
+            "startTime": "08:00 AM",
+            "endTime": "09:20 AM",
+            "subjectCode": "CSE 2101",
+            "subjectName": "Data Structures",
+            "room": "7A01",
+            "section": "A",
+            "confidence": 0.95,
+            "needsReview": false
+          },
+          {
+            "kind": "class",
+            "dayOfWeek": "MW",
+            "startTime": "2:00",
+            "endTime": "3:20",
+            "subjectCode": "CSE 2103",
+            "subjectName": "Algorithms",
+            "room": "7A02",
+            "section": "A",
+            "confidence": 0.95,
+            "needsReview": false
+          },
+          {
+            "kind": "class",
+            "dayOfWeek": "RA",
+            "startTime": "11:00",
+            "endTime": "12:20",
+            "subjectCode": "MAT 2101",
+            "subjectName": "Linear Algebra",
+            "room": "7A03",
+            "section": "A",
+            "confidence": 0.95,
+            "needsReview": false
+          }
+        ]
+      },
+      "expect": {
+        "entryCount": 6,
+        "blockingCount": 0,
+        "flaggedCount": 0,
+        "workingDays": ["SAT", "SUN", "MON", "TUE", "WED", "THU"]
+      }
+    },
+    {
+      "name": "period_table_with_legend_and_merged_3_period_practical",
+      "routine": {
+        "documentType": "weekly_class_routine",
+        "periodLegend": [
+          { "periodNumber": 1, "startTime": "09:00", "endTime": "09:45" },
+          { "periodNumber": 2, "startTime": "09:45", "endTime": "10:30" }
+        ],
+        "entries": [
+          {
+            "kind": "class",
+            "dayOfWeek": "SUN",
+            "periodNumber": 1,
+            "subjectName": "Math",
+            "room": "101",
+            "confidence": 0.93,
+            "needsReview": false
+          },
+          {
+            "kind": "lab",
+            "dayOfWeek": "MON",
+            "startTime": "10:30",
+            "endTime": "13:00",
+            "subjectName": "Workshop Practical (3 Periods)",
+            "room": "Shop 2",
+            "confidence": 0.93,
+            "needsReview": false
+          }
+        ]
+      },
+      "expect": {
+        "entryCount": 2,
+        "blockingCount": 0,
+        "flaggedCount": 0,
+        "firstStartMinutes": 540,
+        "firstEndMinutes": 585,
+        "secondEndMinutes": 780
+      }
+    },
+    {
+      "name": "period_table_without_legend_is_blocking",
+      "routine": {
+        "documentType": "weekly_class_routine",
+        "entries": [
+          {
+            "kind": "class",
+            "dayOfWeek": "SUN",
+            "periodNumber": 2,
+            "subjectName": "Bangla 2nd Paper",
+            "room": "202",
+            "confidence": 0.88,
+            "needsReview": false
+          }
+        ]
+      },
+      "expect": {
+        "entryCount": 1,
+        "blockingCount": 1,
+        "flaggedCount": 1,
+        "firstTimeMissing": true
+      }
+    },
+    {
+      "name": "sections_ab_explicit_groups_biweekly_and_elective",
+      "routine": {
+        "documentType": "weekly_class_routine",
+        "sectionsDetected": ["A", "B"],
+        "availableGroups": [
+          { "section": "A", "groups": ["A1", "A2"] },
+          { "section": "B", "groups": ["B1", "B2"] }
+        ],
+        "entries": [
+          {
+            "kind": "lab",
+            "dayOfWeek": "MON",
+            "startTime": "11:00",
+            "endTime": "13:30",
+            "subjectCode": "CSE 3202",
+            "subjectName": "Database Lab",
+            "room": "7A04",
+            "section": "A",
+            "groupTag": "A1",
+            "creditHours": 0.75,
+            "confidence": 0.96,
+            "needsReview": false
+          },
+          {
+            "kind": "lab",
+            "dayOfWeek": "MON",
+            "startTime": "11:00",
+            "endTime": "13:30",
+            "subjectCode": "CSE 3204",
+            "subjectName": "Microprocessor Lab",
+            "room": "7A05",
+            "section": "A",
+            "groupTag": "A2",
+            "creditHours": 1.5,
+            "confidence": 0.96,
+            "needsReview": false
+          },
+          {
+            "kind": "class",
+            "dayOfWeek": "TUE",
+            "startTime": "09:30",
+            "endTime": "11:00",
+            "subjectCode": "CSE 4101",
+            "subjectName": "AI / Cloud Computing (Elective)",
+            "room": "6B02",
+            "section": "B",
+            "hasAlternative": true,
+            "alternatives": ["CSE 4103 (Cloud Computing)"],
+            "confidence": 0.9,
+            "needsReview": false
+          }
+        ]
+      },
+      "expect": {
+        "entryCount": 3,
+        "blockingCount": 0,
+        "firstIsBiweekly": true,
+        "secondIsBiweekly": false,
+        "thirdHasAlternative": true,
+        "sections": ["A", "B"]
+      }
+    },
+    {
+      "name": "two_shift_exam_and_seat_plan_roll_ranges",
+      "routine": {
+        "documentType": "seat_plan",
+        "shiftsDetected": ["Morning", "Afternoon"],
+        "entries": [
+          {
+            "kind": "exam",
+            "date": "2026-12-15",
+            "dayOfWeek": "১৫/১২/২০২৬ (মঙ্গলবার)",
+            "startTime": "10:00",
+            "endTime": "13:00",
+            "subjectCode": "HSC-101",
+            "subjectName": "Physics 1st Paper",
+            "shift": "Morning",
+            "room": "Hall 101",
+            "rollRange": "200101-200160",
+            "seatInfo": "Hall 101 · Row A-C",
+            "confidence": 0.95,
+            "needsReview": false
+          },
+          {
+            "kind": "exam",
+            "date": "2026-12-15",
+            "dayOfWeek": "15 Dec 2026",
+            "startTime": "14:00",
+            "endTime": "17:00",
+            "subjectCode": "HSC-103",
+            "subjectName": "Accounting 1st Paper",
+            "shift": "Afternoon",
+            "room": "Hall 202",
+            "rollRange": "300001-300080",
+            "seatInfo": "Hall 202 · Bench 1-20",
+            "confidence": 0.95,
+            "needsReview": false
+          }
+        ]
+      },
+      "expect": {
+        "entryCount": 2,
+        "blockingCount": 0,
+        "firstDayOfWeek": "TUE"
+      }
+    }
+  ]
+}

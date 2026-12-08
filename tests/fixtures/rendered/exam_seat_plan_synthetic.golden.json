@@ -1,0 +1,8 @@
+{
+  "documentType": "seat_plan",
+  "shifts": [
+    "Morning",
+    "Afternoon"
+  ],
+  "entriesCount": 2
+}

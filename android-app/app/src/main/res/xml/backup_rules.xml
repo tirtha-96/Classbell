@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<full-backup-content>
+    <include domain="database" path="." />
+    <include domain="sharedpref" path="." />
+    <include domain="file" path="datastore/" />
+    <exclude domain="database" path="classbell.db-wal" />
+    <exclude domain="database" path="classbell.db-shm" />
+</full-backup-content>

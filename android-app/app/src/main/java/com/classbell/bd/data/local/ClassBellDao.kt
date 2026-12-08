@@ -61,6 +61,50 @@ interface ClassBellDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun putCachedAnalysis(cache: AnalysisCacheEntity)
 
+    @Query("SELECT * FROM routines")
+    suspend fun getAllRoutinesSync(): List<RoutineEntity>
+
+    @Query("SELECT * FROM class_entries")
+    suspend fun getAllEntriesSync(): List<ClassEntryEntity>
+
+    @Query("SELECT * FROM skipped_occurrences")
+    suspend fun getAllSkippedSync(): List<SkippedOccurrenceEntity>
+
+    @Query("SELECT * FROM pending_offline_jobs ORDER BY createdAt ASC")
+    fun observePendingOfflineJobs(): Flow<List<PendingOfflineJobEntity>>
+
+    @Query("SELECT * FROM pending_offline_jobs WHERE status = 'QUEUED' ORDER BY createdAt ASC")
+    suspend fun getQueuedOfflineJobsSync(): List<PendingOfflineJobEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertOfflineJob(job: PendingOfflineJobEntity)
+
+    @Query("DELETE FROM pending_offline_jobs WHERE id = :jobId")
+    suspend fun deleteOfflineJob(jobId: String)
+
+    @Query("UPDATE class_entries SET todayOverrideDateIso = :dateIso, todayOverrideRoom = :room, todayOverrideStartMinutes = :startMin, todayOverrideEndMinutes = :endMin WHERE id = :entryId")
+    suspend fun setTodayOverride(entryId: String, dateIso: String, room: String?, startMin: Int?, endMin: Int?)
+
+    @Query("DELETE FROM routines")
+    suspend fun deleteAllRoutines()
+
+    @Query("DELETE FROM skipped_occurrences")
+    suspend fun deleteAllSkipped()
+
+    @Query("DELETE FROM analysis_cache")
+    suspend fun deleteAllCache()
+
+    @Query("DELETE FROM pending_offline_jobs")
+    suspend fun deleteAllOfflineJobs()
+
+    @Transaction
+    suspend fun wipeAllData() {
+        deleteAllRoutines()
+        deleteAllSkipped()
+        deleteAllCache()
+        deleteAllOfflineJobs()
+    }
+
     @Transaction
     suspend fun saveRoutineWithEntries(routine: RoutineEntity, entries: List<ClassEntryEntity>) {
         upsertRoutine(routine)

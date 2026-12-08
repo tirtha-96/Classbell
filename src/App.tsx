@@ -19,8 +19,20 @@ import { STRINGS } from "./utils/i18n";
 import {
   decodeCrRoutineInput,
   matchesSectionAndGroup,
+  parseFullBackupJson,
   preprocessImageFile,
 } from "./utils/routineEngine";
+
+const OFFLINE_QUEUE_KEY = "classbell_offline_queue_v1";
+
+interface OfflineQueuedUpload {
+  id: string;
+  images: Array<{ mimeType: string; base64: string }>;
+  photoUrls: string[];
+  typeHint: "auto" | RoutineType;
+  keepPhoto: boolean;
+  createdAt: number;
+}
 
 const STORAGE_KEYS = {
   routines: "classbell_routines_v1",
@@ -33,7 +45,20 @@ const DEFAULT_SETTINGS: UserSettings = {
   language: "en",
   showBanglaDigits: false,
   leadTimeMinutes: 10,
-  reminderMode: "notification_alarm",
+  reminderMode: "notification",
+  lockScreenPrivacy: "show_all",
+  alarmEnabled: false,
+  alarmScope: "all_classes",
+  alarmLeadTimeMinutes: 10,
+  prepTravelMinutes: 0,
+  alarmAutoStopSeconds: 60,
+  alarmGradualVolume: true,
+  alarmVibrate: true,
+  alarmVolumePercent: 85,
+  classRingtoneId: "builtin:morning_bell",
+  examRingtoneId: "builtin:exam_alert_tone",
+  selectedAlarmCourseKeys: [],
+  biweeklyWeekAStartDate: null,
   clockAppFirstClassEnabled: false,
   snoozeMinutes: 5,
   vacationModeEnabled: false,
@@ -113,6 +138,14 @@ export default function App() {
   } | null>(null);
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [offlineQueue, setOfflineQueue] = useState<OfflineQueuedUpload[]>(() => {
+    try {
+      const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
+      return raw ? (JSON.parse(raw) as OfflineQueuedUpload[]) : [];
+    } catch {
+      return [];
+    }
+  });
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", settings.theme === "dark");
@@ -153,6 +186,26 @@ export default function App() {
   }, [settings]);
 
   useEffect(() => {
+    try {
+      localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(offlineQueue));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [offlineQueue]);
+
+  useEffect(() => {
+    const onBackOnline = () => {
+      if (offlineQueue.length > 0) {
+        const next = offlineQueue[0];
+        setOfflineQueue((prev) => prev.slice(1));
+        void runGeminiExtraction(next.images, next.photoUrls, next.typeHint, next.keepPhoto);
+      }
+    };
+    window.addEventListener("online", onBackOnline);
+    return () => window.removeEventListener("online", onBackOnline);
+  }, [offlineQueue]);
+
+  useEffect(() => {
     if (window.location.hash.includes("routine=")) {
       try {
         const decoded = decodeCrRoutineInput(window.location.href);
@@ -178,6 +231,18 @@ export default function App() {
     setSettings((prev) => ({ ...prev, ...patch }));
   };
 
+  const getOrCreateDeviceId = () => {
+    try {
+      const existing = localStorage.getItem("classbell_device_id");
+      if (existing) return existing;
+      const created = `web-${Math.random().toString(36).slice(2)}-${Date.now().toString(36)}`;
+      localStorage.setItem("classbell_device_id", created);
+      return created;
+    } catch {
+      return "web-session";
+    }
+  };
+
   const runGeminiExtraction = async (
     preparedImages: Array<{ mimeType: string; base64: string }>,
     photoUrls: string[],
@@ -189,17 +254,22 @@ export default function App() {
     setScreen("analyzing");
     setAnalyzingStep(0);
 
-    const stepTimer1 = window.setTimeout(() => setAnalyzingStep(1), 700);
-    const stepTimer2 = window.setTimeout(() => setAnalyzingStep(2), 1600);
+    const stepTimer1 = window.setTimeout(() => setAnalyzingStep(1), 900);
+    const stepTimer2 = window.setTimeout(() => setAnalyzingStep(2), 2800);
+    const stepTimer3 = window.setTimeout(() => setAnalyzingStep(3), 8500);
 
+    const timeoutMs = preparedImages.length > 1 ? 150_000 : 120_000;
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 75_000);
+    const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
 
     try {
       const today = new Date().toISOString().slice(0, 10);
       const res = await fetch("/api/analyze-routine", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Device-Id": getOrCreateDeviceId(),
+        },
         signal: controller.signal,
         body: JSON.stringify({
           images: preparedImages,
@@ -212,6 +282,7 @@ export default function App() {
       window.clearTimeout(timeoutId);
       window.clearTimeout(stepTimer1);
       window.clearTimeout(stepTimer2);
+      window.clearTimeout(stepTimer3);
 
       const rawBody = await res.text();
       let data: Record<string, unknown> = {};
@@ -239,30 +310,68 @@ export default function App() {
 
       const extracted = data.extracted as {
         documentType: string;
+        institutionType?: string | null;
+        layout?: string | null;
+        perspective?: string | null;
         title?: string | null;
         sectionsDetected?: string[];
+        batchesDetected?: string[];
+        shiftsDetected?: string[];
+        streamsDetected?: string[];
         warnings?: string[];
+        documentIssues?: string[];
       };
       const report = data.validationReport as {
         entries: Array<{
           kind: "class" | "lab" | "exam";
+          rawKind?: string | null;
+          examType?: string | null;
           dayOfWeek?: DayCode | null;
           date?: string | null;
           startMinutes: number;
           endMinutes: number;
+          timeMissing?: boolean;
+          isBlocking?: boolean;
+          blockingReasons?: string[];
           subjectName?: string | null;
           subjectCode?: string | null;
           teacher?: string | null;
           room?: string | null;
           building?: string | null;
           section?: string | null;
+          batch?: string | null;
+          shift?: string | null;
+          stream?: string | null;
           groupTag?: string | null;
+          groupLabel?: string | null;
+          rollRange?: string | null;
+          seatInfo?: string | null;
           isAmbiguous?: boolean;
           creditHours?: number | null;
           isBiweekly?: boolean;
+          weekParity?: "odd" | "even" | null;
           hasAlternative?: boolean;
+          alternativeGroup?: string | null;
           alternativeLabel?: string | null;
           alternatives?: string[];
+          pageIndex?: number | null;
+          box_2d?: number[] | null;
+          needsConfirmation?: boolean;
+          verdict?: "match" | "corrected" | "uncertain" | "not_in_image" | null;
+          fieldDisagreements?: Array<{
+            field:
+              | "dayOfWeek"
+              | "date"
+              | "startTime"
+              | "endTime"
+              | "room"
+              | "subjectCode"
+              | "section"
+              | "groupTag"
+              | "rollRange";
+            read1: string | null;
+            read2: string | null;
+          }>;
           confidence: number;
           needsReview: boolean;
           reviewReason?: string | null;
@@ -270,6 +379,8 @@ export default function App() {
         }>;
         availableSections?: string[];
         availableGroups?: Record<string, string[]>;
+        workingDaysDetected?: DayCode[];
+        warnings?: string[];
         isPhotoUnclear: boolean;
       };
 
@@ -280,23 +391,41 @@ export default function App() {
         id: `ai-${Date.now()}-${idx}`,
         routineId: "pending",
         kind: e.kind || "class",
+        rawKind: e.rawKind ?? null,
+        examType: e.examType ?? null,
         subjectName: e.subjectName || "Unnamed Class",
         subjectCode: e.subjectCode ?? null,
         teacher: e.teacher ?? null,
         room: e.room ?? null,
         building: e.building ?? null,
         section: e.section ?? null,
+        batch: e.batch ?? null,
+        shift: e.shift ?? null,
+        stream: e.stream ?? null,
         groupTag: e.groupTag ?? null,
+        groupLabel: e.groupLabel ?? null,
+        rollRange: e.rollRange ?? null,
+        seatInfo: e.seatInfo ?? null,
         isAmbiguous: Boolean(e.isAmbiguous),
         creditHours: typeof e.creditHours === "number" ? e.creditHours : null,
         isBiweekly: Boolean(e.isBiweekly),
+        weekParity: e.weekParity ?? null,
         hasAlternative: Boolean(e.hasAlternative),
+        alternativeGroup: e.alternativeGroup ?? null,
         alternativeLabel: e.alternativeLabel ?? null,
         alternatives: Array.isArray(e.alternatives) ? e.alternatives : undefined,
+        verdict: e.verdict ?? null,
         dayOfWeek: e.dayOfWeek ?? null,
         date: e.date ?? null,
         startMinutes: e.startMinutes,
         endMinutes: e.endMinutes,
+        timeMissing: Boolean(e.timeMissing),
+        isBlocking: Boolean(e.isBlocking),
+        blockingReasons: Array.isArray(e.blockingReasons) ? e.blockingReasons : undefined,
+        pageIndex: typeof e.pageIndex === "number" ? e.pageIndex : 0,
+        box2d: Array.isArray(e.box_2d) ? e.box_2d : null,
+        needsConfirmation: Boolean(e.needsConfirmation),
+        fieldDisagreements: Array.isArray(e.fieldDisagreements) ? e.fieldDisagreements : undefined,
         colorSeed: idx % 6,
         enabled: true,
         needsReview: e.needsReview,
@@ -305,18 +434,58 @@ export default function App() {
         sourceText: e.sourceText ?? null,
       }));
 
+      const batchesDetected = Array.from(
+        new Set([
+          ...(extracted.batchesDetected ?? []),
+          ...mappedEntries.map((m) => m.batch).filter((v): v is string => Boolean(v)),
+        ])
+      );
+      const shiftsDetected = Array.from(
+        new Set([
+          ...(extracted.shiftsDetected ?? []),
+          ...mappedEntries.map((m) => m.shift).filter((v): v is string => Boolean(v)),
+        ])
+      );
+      const streamsDetected = Array.from(
+        new Set([
+          ...(extracted.streamsDetected ?? []),
+          ...mappedEntries.map((m) => m.stream).filter((v): v is string => Boolean(v)),
+        ])
+      );
+
+      const isExamDoc =
+        extracted.documentType === "exam_routine" ||
+        extracted.documentType === "exam_schedule" ||
+        extracted.documentType === "seat_plan";
+
       setPendingReview({
         title:
           extracted.title ||
-          (extracted.documentType === "exam_schedule"
-            ? "Scanned Exam Schedule"
+          (isExamDoc
+            ? extracted.documentType === "seat_plan"
+              ? "Scanned Seat Plan"
+              : "Scanned Exam Schedule"
             : "Scanned Class Routine"),
-        type: extracted.documentType === "exam_schedule" ? "exam" : "weekly",
+        type: isExamDoc ? "exam" : "weekly",
+        documentType: extracted.documentType,
+        institutionType: extracted.institutionType ?? null,
+        layout: extracted.layout ?? null,
+        perspective: extracted.perspective ?? null,
         sectionsDetected: sections,
         selectedSections: sections.length === 1 ? [sections[0]] : [],
         availableGroups: report.availableGroups,
         selectedGroups: [],
-        warnings: extracted.warnings ?? [],
+        workingDaysDetected: report.workingDaysDetected,
+        batchesDetected,
+        shiftsDetected,
+        streamsDetected,
+        selectedBatches: [],
+        selectedShifts: [],
+        selectedStreams: [],
+        rollNumber: "",
+        warnings: Array.from(
+          new Set([...(report.warnings ?? []), ...(extracted.warnings ?? []), ...(extracted.documentIssues ?? [])])
+        ),
         entries: mappedEntries,
         photoUrls: keepPhoto
           ? photoUrls.filter((u) => !u.startsWith("data:application/pdf"))
@@ -330,11 +499,31 @@ export default function App() {
       window.clearTimeout(timeoutId);
       window.clearTimeout(stepTimer1);
       window.clearTimeout(stepTimer2);
-      setAnalysisError(
-        settings.language === "bn"
-          ? "রুটিন পড়তে সময় বেশি লাগছে বা সংযোগ বিচ্ছিন্ন হয়েছে। আবার চেষ্টা করুন।"
-          : "Routine analysis timed out or lost connection. Tap Try again or enter classes manually."
-      );
+      window.clearTimeout(stepTimer3);
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        setOfflineQueue((prev) => [
+          ...prev.slice(-3),
+          {
+            id: `q-${Date.now()}`,
+            images: preparedImages,
+            photoUrls,
+            typeHint,
+            keepPhoto,
+            createdAt: Date.now(),
+          },
+        ]);
+        setAnalysisError(
+          settings.language === "bn"
+            ? "আপনি অফলাইনে আছেন। রুটিনটি কিউয়ে রাখা হয়েছে — ইন্টারনেট এলে স্বয়ংক্রিয়ভাবে বিশ্লেষণ হবে।"
+            : "You are offline. Your scan has been queued and will analyze automatically when internet returns."
+        );
+      } else {
+        setAnalysisError(
+          settings.language === "bn"
+            ? "রুটিন পড়তে সময় বেশি লাগছে বা সংযোগ বিচ্ছিন্ন হয়েছে। আবার চেষ্টা করুন।"
+            : "Routine analysis timed out or lost connection. Tap Try again or enter classes manually."
+        );
+      }
       setScreen("add");
     }
   };
@@ -353,12 +542,22 @@ export default function App() {
         typeHint,
         keepPhoto
       );
-    } catch {
-      setAnalysisError(
-        settings.language === "bn"
-          ? "ছবিটি প্রসেস করা যায়নি। অনুগ্রহ করে JPG বা PNG ছবি দিন।"
-          : "Could not read that image file. Please try another JPG or PNG photo."
-      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg.startsWith("IMAGE_TOO_SMALL:")) {
+        const dims = msg.split(":")[1] ?? "";
+        setAnalysisError(
+          settings.language === "bn"
+            ? `ছবিটি অনেক ছোট (${dims}px)। অনুগ্রহ করে অন্তত ৮০০px চওড়া পরিষ্কার ছবি বা স্ক্রিনশট দিন।`
+            : `This image is too small (${dims}px). Please upload a clearer photo or full-resolution screenshot (at least 800px).`
+        );
+      } else {
+        setAnalysisError(
+          settings.language === "bn"
+            ? "ছবিটি প্রসেস করা যায়নি। অনুগ্রহ করে JPG, PNG বা PDF ফাইল দিন।"
+            : "Could not read that file. Please try another JPG, PNG, or PDF."
+        );
+      }
       setScreen("add");
     }
   };
@@ -383,9 +582,23 @@ export default function App() {
     const routineId = `routine-${Date.now().toString(36)}`;
     const filteredEntries = pendingReview.entries
       .filter((e) =>
-        matchesSectionAndGroup(e, pendingReview.selectedSections, pendingReview.selectedGroups)
+        matchesSectionAndGroup(e, pendingReview.selectedSections, pendingReview.selectedGroups, {
+          selectedBatches: pendingReview.selectedBatches,
+          selectedShifts: pendingReview.selectedShifts,
+          selectedStreams: pendingReview.selectedStreams,
+          rollNumber: pendingReview.rollNumber,
+        })
       )
       .map((e) => ({ ...e, routineId }));
+
+    if (filteredEntries.some((e) => e.isBlocking)) {
+      showToast(
+        settings.language === "bn"
+          ? "লাল চিহ্নিত ক্লাসের দিন বা সময় ঠিক না করে সেভ করা যাবে না"
+          : "Fix or remove red missing-info items before activating reminders"
+      );
+      return;
+    }
 
     const newRoutine: Routine = {
       id: routineId,
@@ -396,6 +609,11 @@ export default function App() {
       sectionsDetected: pendingReview.sectionsDetected,
       availableGroups: pendingReview.availableGroups,
       selectedGroups: pendingReview.selectedGroups ?? [],
+      workingDaysDetected: pendingReview.workingDaysDetected,
+      selectedBatches: pendingReview.selectedBatches,
+      selectedShifts: pendingReview.selectedShifts,
+      selectedStreams: pendingReview.selectedStreams,
+      rollNumber: pendingReview.rollNumber || null,
       isActive: true,
       keptPhotoDataUrl: pendingReview.photoUrls[0] ?? null,
     };
@@ -492,6 +710,7 @@ export default function App() {
             language={settings.language}
             banglaDigits={settings.showBanglaDigits}
             snoozeMinutes={settings.snoozeMinutes}
+            lockScreenPrivacy={settings.lockScreenPrivacy}
             onSnooze={() => {
               setPopupEntry(null);
               showToast(`Snoozed ${settings.snoozeMinutes} min`);
@@ -517,6 +736,10 @@ export default function App() {
           language={settings.language}
           banglaDigits={settings.showBanglaDigits}
           snoozeMinutes={settings.snoozeMinutes}
+          autoStopSeconds={settings.alarmAutoStopSeconds}
+          ringtoneId={alarmEntry.kind === "exam" ? settings.examRingtoneId : settings.classRingtoneId}
+          volumePercent={settings.alarmVolumePercent}
+          gradualVolume={settings.alarmGradualVolume}
           onDismiss={() => setAlarmEntry(null)}
           onSnooze={() => {
             setAlarmEntry(null);
@@ -579,6 +802,9 @@ export default function App() {
           onRenameRoutine={(id, title) =>
             setRoutines((prev) => prev.map((r) => (r.id === id ? { ...r, title } : r)))
           }
+          onChangeRoutineColor={(id, colorTagHex) =>
+            setRoutines((prev) => prev.map((r) => (r.id === id ? { ...r, colorTagHex } : r)))
+          }
           onDeleteRoutine={(id) => {
             setRoutines((prev) => prev.filter((r) => r.id !== id));
             setEntries((prev) => prev.filter((e) => e.routineId !== id));
@@ -613,6 +839,56 @@ export default function App() {
           onOpenCrImport={() => setCrModal({ mode: "import" })}
           onTriggerPopup={(entry) => setPopupEntry(entry)}
           onTriggerAlarm={(entry) => setAlarmEntry(entry)}
+          offlineQueueCount={offlineQueue.length}
+          onRetryOfflineQueue={() => {
+            if (offlineQueue.length > 0) {
+              const next = offlineQueue[0];
+              setOfflineQueue((prev) => prev.slice(1));
+              void runGeminiExtraction(next.images, next.photoUrls, next.typeHint, next.keepPhoto);
+            }
+          }}
+          onRestoreFullBackup={(rawJson) => {
+            try {
+              const pkg = parseFullBackupJson(rawJson);
+              setRoutines(pkg.routines);
+              setEntries(pkg.entries);
+              setSkippedList(pkg.skippedKeys);
+              setSettings((prev) => ({ ...prev, ...pkg.settings }));
+              showToast(
+                settings.language === "bn"
+                  ? "সম্পূর্ণ ব্যাকআপ পুনরুদ্ধার হয়েছে"
+                  : `Restored ${pkg.routines.length} routines from backup`
+              );
+              return true;
+            } catch {
+              showToast(
+                settings.language === "bn" ? "ব্যাকআপ ফাইলটি সঠিক নয়" : "Invalid backup JSON file"
+              );
+              return false;
+            }
+          }}
+          onDeleteAllData={() => {
+            setRoutines([]);
+            setEntries([]);
+            setSkippedList([]);
+            setOfflineQueue([]);
+            setSettings(DEFAULT_SETTINGS);
+            try {
+              localStorage.removeItem(STORAGE_KEYS.routines);
+              localStorage.removeItem(STORAGE_KEYS.entries);
+              localStorage.removeItem(STORAGE_KEYS.skipped);
+              localStorage.removeItem(STORAGE_KEYS.settings);
+              localStorage.removeItem(OFFLINE_QUEUE_KEY);
+            } catch {
+              // Ignore storage cleanup failures
+            }
+            setScreen("home");
+            showToast(
+              settings.language === "bn"
+                ? "আপনার সব ডেটা মুছে ফেলা হয়েছে"
+                : "All routines, alerts, and settings deleted"
+            );
+          }}
         />
       </main>
 

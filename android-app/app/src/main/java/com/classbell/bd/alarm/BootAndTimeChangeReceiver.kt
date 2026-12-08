@@ -12,6 +12,10 @@ import com.classbell.bd.data.settings.SettingsDataStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import java.time.LocalDate
+import java.time.LocalTime
+import java.time.ZoneId
+import java.time.ZonedDateTime
 
 class AlarmBroadcastReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -29,7 +33,7 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
                         dao.skipOccurrence(SkippedOccurrenceEntity(entryId, dateIso))
                         (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
                             .cancel(entryId.hashCode())
-                        AlarmScheduler.rescheduleAll(context, dao, settings)
+                        AlarmScheduler.reconcile(context, dao, settings)
                         return@launch
                     }
                     NotificationRenderer.ACTION_SNOOZE -> {
@@ -39,14 +43,16 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
                         (context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager)
                             .cancel(entryId.hashCode())
                         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                        val classStartMillis = computeClassStartMillis(entry.startMinutes, entry.todayOverrideDateIso, entry.todayOverrideStartMinutes, dateIso)
                         AlarmScheduler.scheduleSingle(
                             context,
                             alarmManager,
                             AlarmScheduler.ScheduledTrigger(
                                 entry = entry,
                                 triggerMillis = System.currentTimeMillis() + settings.snoozeMinutes * 60_000L,
+                                classStartMillis = classStartMillis,
                                 occurrenceDateIso = dateIso,
-                                useAlarm = true,
+                                useAlarm = settings.alarmEnabled || (entry.alarmOverride == true),
                                 isNightBefore = false
                             )
                         )
@@ -73,14 +79,32 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
                 if (dao.isSkipped(entryId, dateIso)) return@launch
                 val entry = dao.getEntryById(entryId) ?: return@launch
 
+                val extraClassStart = intent.getLongExtra(AlarmScheduler.EXTRA_CLASS_START_MILLIS, -1L)
+                val classStartMillis = if (extraClassStart > 0L) {
+                    extraClassStart
+                } else {
+                    computeClassStartMillis(entry.startMinutes, entry.todayOverrideDateIso, entry.todayOverrideStartMinutes, dateIso)
+                }
+
+                val leadMinutes = if (isNightBefore) {
+                    0
+                } else {
+                    ((classStartMillis - System.currentTimeMillis()) / 60_000L).toInt()
+                        .coerceAtLeast(1)
+                }
+
                 NotificationRenderer.showClassNotification(
                     context = context,
                     entry = entry,
                     dateIso = dateIso,
-                    leadMinutes = entry.leadMinutesOverride ?: settings.leadTimeMinutes,
+                    leadMinutes = leadMinutes,
+                    classStartMillis = classStartMillis,
                     isNightBefore = isNightBefore,
                     banglaDigits = settings.showBanglaDigits,
-                    snoozeMinutes = settings.snoozeMinutes
+                    snoozeMinutes = settings.snoozeMinutes,
+                    lockScreenPrivacy = settings.lockScreenPrivacy,
+                    channelVersion = settings.notificationChannelVersion,
+                    useFullScreenIntent = useAlarm && !isNightBefore
                 )
 
                 if (useAlarm && !isNightBefore) {
@@ -91,12 +115,24 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
                     ContextCompat.startForegroundService(context, svc)
                 }
 
-                // Rolling window: schedule next occurrence when this one fires
-                AlarmScheduler.rescheduleAll(context, dao, settings)
+                // Rolling window reconciliation after trigger fires
+                AlarmScheduler.reconcile(context, dao, settings)
             } finally {
                 pendingResult.finish()
             }
         }
+    }
+
+    private fun computeClassStartMillis(
+        startMin: Int,
+        overrideDateIso: String?,
+        overrideStartMin: Int?,
+        dateIso: String
+    ): Long {
+        val effectiveStart = if (overrideDateIso == dateIso && overrideStartMin != null) overrideStartMin else startMin
+        val date = runCatching { LocalDate.parse(dateIso) }.getOrDefault(LocalDate.now())
+        val time = LocalTime.of((effectiveStart / 60).coerceIn(0, 23), (effectiveStart % 60).coerceIn(0, 59))
+        return ZonedDateTime.of(date, time, ZoneId.systemDefault()).toInstant().toEpochMilli()
     }
 }
 
@@ -107,8 +143,9 @@ class BootAndTimeChangeReceiver : BroadcastReceiver() {
             try {
                 val dao = ClassBellDatabase.getInstance(context).dao()
                 val settings = SettingsDataStore(context).getSnapshot()
-                AlarmScheduler.rescheduleAll(context, dao, settings)
+                AlarmScheduler.reconcile(context, dao, settings)
                 ReminderTopUpWorker.enqueueDaily(context)
+                com.classbell.bd.widget.NextClassesWidgetProvider.requestRefresh(context)
             } finally {
                 pendingResult.finish()
             }

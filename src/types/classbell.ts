@@ -13,6 +13,24 @@ export type OemBrand =
   | "infinix_tecno"
   | "walton_symphony";
 
+export interface FieldDisagreement {
+  field:
+    | "dayOfWeek"
+    | "date"
+    | "startTime"
+    | "endTime"
+    | "room"
+    | "subjectCode"
+    | "section"
+    | "groupTag"
+    | "rollRange";
+  read1: string | null;
+  read2: string | null;
+}
+
+export type LockScreenPrivacy = "show_all" | "hide_details" | "hide_on_lockscreen";
+export type AlarmScope = "all_classes" | "first_class_only" | "selected_courses" | "exams_only";
+
 export interface Routine {
   id: string;
   title: string;
@@ -22,6 +40,12 @@ export interface Routine {
   sectionsDetected: string[];
   availableGroups?: Record<string, string[]>;
   selectedGroups?: string[];
+  workingDaysDetected?: DayCode[];
+  selectedBatches?: string[];
+  selectedShifts?: string[];
+  selectedStreams?: string[];
+  rollNumber?: string | null;
+  colorTagHex?: string;
   isActive: boolean;
   keptPhotoDataUrl?: string | null;
 }
@@ -30,23 +54,45 @@ export interface ClassEntry {
   id: string;
   routineId: string;
   kind: EntryKind;
+  rawKind?: string | null;
+  examType?: string | null;
   subjectName: string;
   subjectCode?: string | null;
   teacher?: string | null;
   room?: string | null;
   building?: string | null;
   section?: string | null;
+  batch?: string | null;
+  shift?: string | null;
+  stream?: string | null;
   groupTag?: string | null;
+  groupLabel?: string | null;
+  rollRange?: string | null;
+  seatInfo?: string | null;
   isAmbiguous?: boolean;
   creditHours?: number | null;
   isBiweekly?: boolean;
+  weekParity?: "odd" | "even" | "A" | "B" | null;
   hasAlternative?: boolean;
+  alternativeGroup?: string | null;
   alternativeLabel?: string | null;
   alternatives?: string[];
+  verdict?: "match" | "corrected" | "uncertain" | "not_in_image" | null;
   dayOfWeek?: DayCode | null;
   date?: string | null; // YYYY-MM-DD
   startMinutes: number;
   endMinutes: number;
+  todayOverrideDate?: string | null;
+  todayOverrideRoom?: string | null;
+  todayOverrideStartMinutes?: number | null;
+  todayOverrideEndMinutes?: number | null;
+  timeMissing?: boolean;
+  isBlocking?: boolean;
+  blockingReasons?: string[];
+  pageIndex?: number | null;
+  box2d?: number[] | null;
+  needsConfirmation?: boolean;
+  fieldDisagreements?: FieldDisagreement[];
   colorSeed: number;
   enabled: boolean;
   leadMinutesOverride?: number | null;
@@ -62,6 +108,19 @@ export interface UserSettings {
   showBanglaDigits: boolean;
   leadTimeMinutes: number;
   reminderMode: ReminderMode;
+  lockScreenPrivacy: LockScreenPrivacy;
+  alarmEnabled: boolean;
+  alarmScope: AlarmScope;
+  alarmLeadTimeMinutes: number;
+  prepTravelMinutes: number;
+  alarmAutoStopSeconds: number;
+  alarmGradualVolume: boolean;
+  alarmVibrate: boolean;
+  alarmVolumePercent: number;
+  classRingtoneId: string;
+  examRingtoneId: string;
+  selectedAlarmCourseKeys: string[];
+  biweeklyWeekAStartDate: string | null;
   clockAppFirstClassEnabled: boolean;
   snoozeMinutes: number;
   vacationModeEnabled: boolean;
@@ -85,10 +144,22 @@ export interface UserSettings {
 export interface PendingReviewState {
   title: string;
   type: RoutineType;
+  documentType?: string;
+  institutionType?: string | null;
+  layout?: string | null;
+  perspective?: string | null;
   sectionsDetected: string[];
   selectedSections: string[];
   availableGroups?: Record<string, string[]>;
   selectedGroups?: string[];
+  workingDaysDetected?: DayCode[];
+  batchesDetected?: string[];
+  shiftsDetected?: string[];
+  streamsDetected?: string[];
+  selectedBatches?: string[];
+  selectedShifts?: string[];
+  selectedStreams?: string[];
+  rollNumber?: string;
   warnings: string[];
   entries: ClassEntry[];
   photoUrls: string[];

@@ -18,6 +18,8 @@
     <application
         android:name=".ClassBellApp"
         android:allowBackup="true"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:fullBackupContent="@xml/backup_rules"
         android:icon="@android:drawable/ic_lock_idle_alarm"
         android:label="@string/app_name"
         android:supportsRtl="true"
@@ -59,11 +61,12 @@
                 <data android:mimeType="application/json" />
             </intent-filter>
 
-            <!-- Share up to 4 routine images -->
+            <!-- Share up to 4 routine images or PDFs -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND_MULTIPLE" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="image/*" />
+                <data android:mimeType="application/pdf" />
             </intent-filter>
 
             <!-- Open shared .json or classbell://import link -->
@@ -106,7 +109,19 @@
                 <action android:name="android.intent.action.TIME_SET" />
                 <action android:name="android.intent.action.TIMEZONE_CHANGED" />
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.app.action.SCHEDULE_EXACT_ALARM_PERMISSION_STATE_CHANGED" />
             </intent-filter>
+        </receiver>
+
+        <receiver
+            android:name=".widget.NextClassesWidgetProvider"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/widget_next_classes_info" />
         </receiver>
     </application>
 </manifest>

@@ -9,7 +9,9 @@
     <string name="alarm_channel_name">ClassBell Alarm</string>
     <string name="alarm_ringing_now">Class starting soon</string>
     <string name="notif_starts_in">Starts in %1$s min</string>
-    <string name="notif_tomorrow_exam">Tomorrow exam reminder</string>
+    <string name="notif_tomorrow_exam">Tomorrow exam · 8 PM reminder</string>
+    <string name="notif_private_placeholder">Upcoming class reminder</string>
+    <string name="notif_summary_title">%1$d upcoming classes today</string>
     <string name="action_snooze">Snooze %1$d min</string>
     <string name="action_skip_today">Skip today</string>
     <string name="action_open">Open</string>

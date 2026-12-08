@@ -18,7 +18,8 @@ class ReminderTopUpWorker(
     override suspend fun doWork(): Result {
         val dao = ClassBellDatabase.getInstance(applicationContext).dao()
         val settings = SettingsDataStore(applicationContext).getSnapshot()
-        AlarmScheduler.rescheduleAll(applicationContext, dao, settings)
+        AlarmScheduler.reconcile(applicationContext, dao, settings)
+        com.classbell.bd.widget.NextClassesWidgetProvider.requestRefresh(applicationContext)
         return Result.success()
     }
 

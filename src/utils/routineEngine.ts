@@ -14,10 +14,36 @@ export function jsDayToDayCode(jsDay: number): DayCode {
   return map[jsDay] ?? "SUN";
 }
 
+export interface RoutineFilterSelection {
+  selectedSections: string[];
+  selectedGroups?: string[];
+  selectedBatches?: string[];
+  selectedShifts?: string[];
+  selectedStreams?: string[];
+  rollNumber?: string | null;
+}
+
+export function rollMatchesRange(rollInput?: string | null, rangeText?: string | null): boolean {
+  if (!rollInput || !rollInput.trim() || !rangeText || !rangeText.trim()) return true;
+  const rollNum = Number(rollInput.replace(/[^0-9]/g, ""));
+  if (!Number.isFinite(rollNum) || rollNum <= 0) return true;
+  const matches = rangeText.match(/\d+/g);
+  if (!matches || matches.length === 0) return true;
+  if (matches.length >= 2) {
+    const low = Number(matches[0]);
+    const high = Number(matches[1]);
+    if (Number.isFinite(low) && Number.isFinite(high)) {
+      return rollNum >= Math.min(low, high) && rollNum <= Math.max(low, high);
+    }
+  }
+  return matches.some((m) => Number(m) === rollNum);
+}
+
 export function matchesSectionAndGroup(
-  entry: Pick<ClassEntry, "section" | "groupTag">,
+  entry: Pick<ClassEntry, "section" | "groupTag" | "batch" | "shift" | "stream" | "rollRange">,
   selectedSections: string[],
-  selectedGroups?: string[]
+  selectedGroups?: string[],
+  extra?: Partial<RoutineFilterSelection>
 ): boolean {
   if (selectedSections.length > 0 && entry.section) {
     const secNorm = entry.section.trim().toLowerCase();
@@ -36,7 +62,57 @@ export function matchesSectionAndGroup(
     }
   }
 
+  if (extra?.selectedBatches?.length && entry.batch) {
+    const bNorm = entry.batch.trim().toLowerCase();
+    if (!extra.selectedBatches.some((b) => b.trim().toLowerCase() === bNorm)) return false;
+  }
+  if (extra?.selectedShifts?.length && entry.shift) {
+    const shNorm = entry.shift.trim().toLowerCase();
+    if (!extra.selectedShifts.some((s) => s.trim().toLowerCase() === shNorm)) return false;
+  }
+  if (extra?.selectedStreams?.length && entry.stream) {
+    const stNorm = entry.stream.trim().toLowerCase();
+    if (!extra.selectedStreams.some((s) => s.trim().toLowerCase() === stNorm)) return false;
+  }
+  if (extra?.rollNumber && !rollMatchesRange(extra.rollNumber, entry.rollRange)) {
+    return false;
+  }
+
   return true;
+}
+
+export function getWeekParityForDate(
+  dateIso: string,
+  weekAStartIso?: string | null
+): "A" | "B" | null {
+  if (!weekAStartIso) return null;
+  const anchor = new Date(`${weekAStartIso}T00:00:00`);
+  const target = new Date(`${dateIso}T00:00:00`);
+  if (Number.isNaN(anchor.getTime()) || Number.isNaN(target.getTime())) return null;
+  // Align both to Sunday-based week start (Bangladesh week starts Sunday/Saturday)
+  const alignSunday = (d: Date) => {
+    const c = new Date(d);
+    c.setDate(c.getDate() - c.getDay());
+    c.setHours(0, 0, 0, 0);
+    return c;
+  };
+  const aSun = alignSunday(anchor);
+  const tSun = alignSunday(target);
+  const weeksDiff = Math.round((tSun.getTime() - aSun.getTime()) / (7 * 24 * 60 * 60 * 1000));
+  return Math.abs(weeksDiff) % 2 === 0 ? "A" : "B";
+}
+
+export function resolveEffectiveEntryForDate(
+  entry: ClassEntry,
+  dateIso: string
+): ClassEntry {
+  if (entry.todayOverrideDate !== dateIso) return entry;
+  return {
+    ...entry,
+    room: entry.todayOverrideRoom ?? entry.room,
+    startMinutes: entry.todayOverrideStartMinutes ?? entry.startMinutes,
+    endMinutes: entry.todayOverrideEndMinutes ?? entry.endMinutes,
+  };
 }
 
 export function getNextClassOccurrence(
@@ -48,6 +124,7 @@ export function getNextClassOccurrence(
 ): { entry: ClassEntry; routine: Routine; startDate: Date; leadMinutes: number } | null {
   const activeRoutineMap = new Map(routines.filter((r) => r.isActive).map((r) => [r.id, r]));
   const candidates: Array<{ entry: ClassEntry; routine: Routine; startDate: Date; leadMinutes: number }> = [];
+  const seenOccurrenceKeys = new Set<string>();
 
   for (let offset = 0; offset < 14; offset++) {
     const d = new Date(now);
@@ -61,22 +138,39 @@ export function getNextClassOccurrence(
     }
 
     const dayCode = jsDayToDayCode(d.getDay());
+    const currentParity = getWeekParityForDate(dateIso, settings.biweeklyWeekAStartDate);
 
-    for (const entry of entries) {
-      if (!entry.enabled) continue;
-      const routine = activeRoutineMap.get(entry.routineId);
+    for (const rawEntry of entries) {
+      if (!rawEntry.enabled || rawEntry.timeMissing || rawEntry.isBlocking) continue;
+      const routine = activeRoutineMap.get(rawEntry.routineId);
       if (!routine) continue;
-      if (!matchesSectionAndGroup(entry, routine.selectedSections, routine.selectedGroups)) {
+      if (
+        !matchesSectionAndGroup(rawEntry, routine.selectedSections, routine.selectedGroups, {
+          selectedBatches: routine.selectedBatches,
+          selectedShifts: routine.selectedShifts,
+          selectedStreams: routine.selectedStreams,
+          rollNumber: routine.rollNumber,
+        })
+      ) {
         continue;
       }
 
       const matches =
-        entry.kind === "exam" && entry.date
-          ? entry.date === dateIso
-          : entry.dayOfWeek === dayCode;
+        rawEntry.kind === "exam" && rawEntry.date
+          ? rawEntry.date === dateIso
+          : rawEntry.dayOfWeek === dayCode;
 
       if (!matches) continue;
-      if (skippedKeys.has(`${entry.id}|${dateIso}`)) continue;
+      if (rawEntry.isBiweekly && currentParity) {
+        const expected = rawEntry.weekParity ?? "A";
+        if (expected !== currentParity) continue;
+      }
+      if (skippedKeys.has(`${rawEntry.id}|${dateIso}`)) continue;
+
+      const entry = resolveEffectiveEntryForDate(rawEntry, dateIso);
+      const dedupeKey = `${dateIso}|${entry.startMinutes}|${entry.subjectName.trim().toLowerCase()}`;
+      if (seenOccurrenceKeys.has(dedupeKey)) continue;
+      seenOccurrenceKeys.add(dedupeKey);
 
       const start = new Date(d);
       start.setHours(Math.floor(entry.startMinutes / 60), entry.startMinutes % 60, 0, 0);
@@ -92,6 +186,48 @@ export function getNextClassOccurrence(
 
   candidates.sort((a, b) => a.startDate.getTime() - b.startDate.getTime());
   return candidates[0] ?? null;
+}
+
+export interface FullBackupPackage {
+  schemaVersion: 1;
+  exportedAt: number;
+  routines: Routine[];
+  entries: ClassEntry[];
+  skippedKeys: string[];
+  settings: UserSettings;
+}
+
+export function exportFullBackupJson(
+  routines: Routine[],
+  entries: ClassEntry[],
+  skippedKeys: string[],
+  settings: UserSettings
+): string {
+  const cleanRoutines = routines.map((r) => ({ ...r, keptPhotoDataUrl: null }));
+  const pkg: FullBackupPackage = {
+    schemaVersion: 1,
+    exportedAt: Date.now(),
+    routines: cleanRoutines,
+    entries,
+    skippedKeys,
+    settings,
+  };
+  return JSON.stringify(pkg, null, 2);
+}
+
+export function parseFullBackupJson(raw: string): FullBackupPackage {
+  const parsed = JSON.parse(raw) as Partial<FullBackupPackage>;
+  if (!parsed || !Array.isArray(parsed.routines) || !Array.isArray(parsed.entries)) {
+    throw new Error("INVALID_BACKUP_FILE");
+  }
+  return {
+    schemaVersion: 1,
+    exportedAt: typeof parsed.exportedAt === "number" ? parsed.exportedAt : Date.now(),
+    routines: parsed.routines,
+    entries: parsed.entries,
+    skippedKeys: Array.isArray(parsed.skippedKeys) ? parsed.skippedKeys : [],
+    settings: (parsed.settings ?? {}) as UserSettings,
+  };
 }
 
 async function loadDrawableImage(file: File): Promise<{ width: number; height: number; draw: (ctx: CanvasRenderingContext2D, w: number, h: number) => void; cleanup: () => void }> {
@@ -139,7 +275,7 @@ async function readFileAsBase64(file: File): Promise<string> {
 
 export async function preprocessImageFile(
   file: File,
-  maxLongSide = 2048,
+  maxLongSide = 3072,
   quality = 0.85
 ): Promise<{ mimeType: string; base64: string; dataUrl: string; hash: string }> {
   const isPdf =
@@ -159,9 +295,12 @@ export async function preprocessImageFile(
   const loaded = await loadDrawableImage(file);
   try {
     const longSide = Math.max(loaded.width, loaded.height);
+    if (longSide < 800) {
+      throw new Error(`IMAGE_TOO_SMALL:${loaded.width}x${loaded.height}`);
+    }
     const scale = longSide > maxLongSide ? maxLongSide / longSide : 1;
-    const w = Math.max(1, Math.round(loaded.width * scale));
-    const h = Math.max(1, Math.round(loaded.height * scale));
+    let w = Math.max(1, Math.round(loaded.width * scale));
+    let h = Math.max(1, Math.round(loaded.height * scale));
 
     const canvas = document.createElement("canvas");
     canvas.width = w;
@@ -171,8 +310,19 @@ export async function preprocessImageFile(
     loaded.draw(ctx, w, h);
 
     let dataUrl = canvas.toDataURL("image/jpeg", quality);
-    if (dataUrl.length > 4_000_000) {
-      dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+    if (dataUrl.length > 5_200_000) {
+      dataUrl = canvas.toDataURL("image/jpeg", 0.74);
+    }
+    if (dataUrl.length > 5_200_000) {
+      const shrink = 2400 / Math.max(w, h);
+      if (shrink < 1) {
+        w = Math.round(w * shrink);
+        h = Math.round(h * shrink);
+        canvas.width = w;
+        canvas.height = h;
+        loaded.draw(ctx, w, h);
+      }
+      dataUrl = canvas.toDataURL("image/jpeg", 0.68);
     }
     const base64 = dataUrl.split(",")[1] ?? "";
 
@@ -462,33 +612,82 @@ export function computeRoutineAnalysis(entries: ClassEntry[]): RoutineCreditAndA
   };
 }
 
+export interface BuiltinRingtoneMeta {
+  id: string;
+  labelEn: string;
+  labelBn: string;
+  rawResName: string;
+}
+
+export const BUILTIN_RINGTONES: BuiltinRingtoneMeta[] = [
+  { id: "builtin:morning_bell", labelEn: "Morning Bell (Default)", labelBn: "মর্নিং বেল (ডিফল্ট)", rawResName: "morning_bell" },
+  { id: "builtin:soft_chime", labelEn: "Soft Marimba Chime", labelBn: "সফট মারিম্বা", rawResName: "soft_chime" },
+  { id: "builtin:campus_pulse", labelEn: "Campus Pulse", labelBn: "ক্যাম্পাস পালস", rawResName: "campus_pulse" },
+  { id: "builtin:calm_marimba", labelEn: "Calm Arpeggio", labelBn: "শান্ত আর্পেজিও", rawResName: "calm_marimba" },
+  { id: "builtin:dawn_breeze", labelEn: "Dawn Breeze", labelBn: "ভোরের সুর", rawResName: "dawn_breeze" },
+  { id: "builtin:exam_alert_tone", labelEn: "Exam Priority Bell", labelBn: "পরীক্ষার সতর্ক বেল", rawResName: "exam_alert_tone" },
+];
+
 class AlarmTonePlayer {
   private ctx: AudioContext | null = null;
   private timer: number | null = null;
 
-  start() {
+  start(options?: { toneId?: string; volume?: number; gradual?: boolean; singlePreview?: boolean }) {
     this.stop();
+    const toneId = options?.toneId ?? "builtin:morning_bell";
+    const targetVol = Math.max(0.05, Math.min(0.45, (options?.volume ?? 0.85) * 0.32));
+    const gradual = options?.gradual ?? true;
+    let ringCount = 0;
+
     try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       this.ctx = new AudioCtx();
+
       const ringOnce = () => {
         if (!this.ctx) return;
+        ringCount++;
+        const rampFactor = gradual && !options?.singlePreview ? Math.min(1, 0.35 + ringCount * 0.16) : 1;
+        const peak = targetVol * rampFactor;
         const now = this.ctx.currentTime;
-        const osc = this.ctx.createOscillator();
-        const gain = this.ctx.createGain();
-        osc.type = "triangle";
-        osc.frequency.setValueAtTime(880, now);
-        osc.frequency.setValueAtTime(1046.5, now + 0.16);
-        gain.gain.setValueAtTime(0.001, now);
-        gain.gain.exponentialRampToValueAtTime(0.16, now + 0.03);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
-        osc.connect(gain);
-        gain.connect(this.ctx.destination);
-        osc.start(now);
-        osc.stop(now + 0.48);
+
+        const freqs =
+          toneId === "builtin:soft_chime"
+            ? [523.25, 659.25, 783.99]
+            : toneId === "builtin:campus_pulse"
+            ? [880, 1174.66]
+            : toneId === "builtin:calm_marimba"
+            ? [440, 554.37, 659.25, 880]
+            : toneId === "builtin:dawn_breeze"
+            ? [392, 493.88, 587.33]
+            : toneId === "builtin:exam_alert_tone"
+            ? [987.77, 1318.5, 987.77]
+            : [783.99, 1046.5];
+
+        freqs.forEach((freq, idx) => {
+          if (!this.ctx) return;
+          const osc = this.ctx.createOscillator();
+          const gain = this.ctx.createGain();
+          osc.type = toneId === "builtin:dawn_breeze" || toneId === "builtin:soft_chime" ? "sine" : "triangle";
+          const t0 = now + idx * 0.14;
+          osc.frequency.setValueAtTime(freq, t0);
+          gain.gain.setValueAtTime(0.001, t0);
+          gain.gain.exponentialRampToValueAtTime(peak, t0 + 0.03);
+          gain.gain.exponentialRampToValueAtTime(0.001, t0 + 0.42);
+          osc.connect(gain);
+          gain.connect(this.ctx.destination);
+          osc.start(t0);
+          osc.stop(t0 + 0.45);
+        });
       };
+
       ringOnce();
-      this.timer = window.setInterval(ringOnce, 1200);
+      if (options?.singlePreview) {
+        this.timer = window.setTimeout(() => this.stop(), 1100);
+      } else {
+        this.timer = window.setInterval(ringOnce, 1400);
+      }
     } catch {
       // Ignore if browser audio policy blocks autoplay before gesture
     }
@@ -497,6 +696,7 @@ class AlarmTonePlayer {
   stop() {
     if (this.timer !== null) {
       window.clearInterval(this.timer);
+      window.clearTimeout(this.timer);
       this.timer = null;
     }
     if (this.ctx) {

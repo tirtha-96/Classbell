@@ -89,9 +89,10 @@ export const STRINGS = {
     continueBtn: "Continue",
     cancelBtn: "Cancel",
     analyzingSteps: [
-      "Cleaning & rotating photo (2048 px max)",
+      "Cleaning & rotating photo (3072 px max)",
       "Reading timetable cells & Bangla/English text",
-      "Double-checking rooms, times & overlaps",
+      "Checking rooms, times, credits & overlaps",
+      "Running second-pass audit on flagged entries",
     ],
     photoUnclearTitle: "Photo not clear enough",
     photoUnclearTips: [
@@ -163,9 +164,10 @@ export const STRINGS = {
     continueBtn: "এগিয়ে যান",
     cancelBtn: "বাতিল",
     analyzingSteps: [
-      "ছবি পরিষ্কার ও সোজা করা হচ্ছে (সর্বোচ্চ ২০৪৮ px)",
+      "ছবি পরিষ্কার ও সোজা করা হচ্ছে (সর্বোচ্চ ৩০৭২ px)",
       "রুটিনের ঘর ও বাংলা/ইংরেজি লেখা পড়া হচ্ছে",
-      "কক্ষ নম্বর, সময় ও ওভারল্যাপ যাচাই করা হচ্ছে",
+      "কক্ষ নম্বর, সময়, ক্রেডিট ও ওভারল্যাপ যাচাই হচ্ছে",
+      "সন্দেহজনক ঘরগুলোতে দ্বিতীয় ধাপের নিরীক্ষা চলছে",
     ],
     photoUnclearTitle: "ছবিটি যথেষ্ট স্পষ্ট নয়",
     photoUnclearTips: [

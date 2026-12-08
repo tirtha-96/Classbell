@@ -4,6 +4,19 @@ compatibility_date = "2025-11-01"
 
 [vars]
 ALLOWED_ORIGIN = "*"
+DISABLE_AI = "false"
+
+# Persistent KV store for SHA-256 result cache, 60s model cooldowns, and rate limits
+# Create via: npx wrangler kv namespace create CLASSBELL_CACHE
+# [[kv_namespaces]]
+# binding = "CLASSBELL_CACHE"
+# id = "YOUR_KV_NAMESPACE_ID"
+
+# Optional D1 binding alternative:
+# [[d1_databases]]
+# binding = "CLASSBELL_DB"
+# database_name = "classbell-cache"
+# database_id = "YOUR_D1_DATABASE_ID"
 
 # Configure secrets via Wrangler CLI (never commit secrets here):
 # npx wrangler secret put GEMINI_API_KEY
