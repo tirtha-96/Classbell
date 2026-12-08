@@ -1,0 +1,24 @@
+{
+  "id": "evening_program_unmarked_times",
+  "synthetic": true,
+  "documentType": "weekly_class_routine",
+  "expectedEntries": [
+    {
+      "dayOfWeek": "FRI",
+      "startTime": "17:00",
+      "endTime": "18:20",
+      "subjectName": "Corporate Finance",
+      "room": "501"
+    },
+    {
+      "dayOfWeek": "FRI",
+      "startTime": "18:30",
+      "endTime": "21:30",
+      "subjectName": "Strategic Management",
+      "room": "502"
+    }
+  ],
+  "pages": [
+    "evening_program_unmarked_times.png"
+  ]
+}

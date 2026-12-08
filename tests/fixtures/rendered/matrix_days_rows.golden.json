@@ -1,0 +1,64 @@
+{
+  "id": "matrix_days_rows",
+  "synthetic": true,
+  "documentType": "weekly_class_routine",
+  "expectedEntries": [
+    {
+      "dayOfWeek": "SAT",
+      "startTime": "09:00",
+      "endTime": "10:00",
+      "subjectName": "Physics"
+    },
+    {
+      "dayOfWeek": "SAT",
+      "startTime": "10:15",
+      "endTime": "11:15",
+      "subjectName": "Chemistry"
+    },
+    {
+      "dayOfWeek": "SAT",
+      "startTime": "11:30",
+      "endTime": "12:30",
+      "subjectName": "Biology"
+    },
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "09:00",
+      "endTime": "10:00",
+      "subjectName": "English"
+    },
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "10:15",
+      "endTime": "11:15",
+      "subjectName": "Mathematics"
+    },
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "11:30",
+      "endTime": "12:30",
+      "subjectName": "ICT"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "09:00",
+      "endTime": "10:00",
+      "subjectName": "Accounting"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "10:15",
+      "endTime": "11:15",
+      "subjectName": "Economics"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "11:30",
+      "endTime": "12:30",
+      "subjectName": "Statistics"
+    }
+  ],
+  "pages": [
+    "matrix_days_rows.png"
+  ]
+}

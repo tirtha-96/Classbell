@@ -1,0 +1,34 @@
+{
+  "id": "screenshot_with_ui_chrome",
+  "synthetic": true,
+  "documentType": "weekly_class_routine",
+  "expectedEntries": [
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "09:00",
+      "endTime": "10:00",
+      "subjectName": "Bangla"
+    },
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "10:00",
+      "endTime": "11:00",
+      "subjectName": "English"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "09:00",
+      "endTime": "10:00",
+      "subjectName": "Math"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "10:00",
+      "endTime": "11:00",
+      "subjectName": "Science"
+    }
+  ],
+  "pages": [
+    "screenshot_with_ui_chrome.png"
+  ]
+}

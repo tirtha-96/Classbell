@@ -26,6 +26,25 @@
     { "label": "Standalone R", "input": "R", "expectedDays": ["THU"] },
     { "label": "Standalone A", "input": "A", "expectedDays": ["SAT"] }
   ],
+  "normalizationVectors": [
+    { "field": "date", "left": "2026-12-15", "right": "15 Dec 2026", "equal": true },
+    { "field": "date", "left": "2026-12-15", "right": "১৫/১২/২০২৬", "equal": true },
+    { "field": "date", "left": "2026-12-15", "right": "১৫ ডিসেম্বর ২০২৬", "equal": true },
+    { "field": "startTime", "left": "16:00", "right": "04:00 PM", "equal": true },
+    { "field": "endTime", "left": "১৬:৩০", "right": "4:30 PM", "equal": true },
+    { "field": "dayOfWeek", "left": "Saturday", "right": "SAT", "equal": true },
+    { "field": "dayOfWeek", "left": "রবিবার", "right": "SUN", "equal": true },
+    { "field": "dayOfWeek", "left": "ST", "right": "Sunday/Tuesday", "equal": true },
+    { "field": "room", "left": " r-501 ", "right": "R501", "equal": true },
+    { "field": "room", "left": "R-৫০১", "right": "r501", "equal": true },
+    { "field": "room", "left": "Computer Lab", "right": "Computer  Lab", "equal": true },
+    { "field": "subjectCode", "left": "CSE 3202", "right": "CSE3202", "equal": true },
+    { "field": "subjectCode", "left": "ENG-1101", "right": "ENG 1101", "equal": true },
+    { "field": "section", "left": " section a ", "right": "SECTION A", "equal": true },
+    { "field": "groupTag", "left": "a1 / b1", "right": "A1/B1", "equal": true },
+    { "field": "rollRange", "left": "২০০১০১ – ২০০১৬০", "right": "200101-200160", "equal": true },
+    { "field": "room", "left": "R-501", "right": "R-502", "equal": false }
+  ],
   "routineVectors": [
     {
       "name": "bangla_time_and_dot_ranges",

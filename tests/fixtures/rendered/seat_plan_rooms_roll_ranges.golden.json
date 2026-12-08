@@ -1,0 +1,34 @@
+{
+  "id": "seat_plan_rooms_roll_ranges",
+  "synthetic": true,
+  "documentType": "exam_routine",
+  "expectedEntries": [
+    {
+      "date": "2026-12-15",
+      "subjectName": "Physics",
+      "room": "Hall 101",
+      "rollRange": "200101-200160",
+      "shift": "Morning",
+      "kind": "exam"
+    },
+    {
+      "date": "2026-12-15",
+      "subjectName": "Accounting",
+      "room": "Room 204",
+      "rollRange": "300001-300080",
+      "shift": "Afternoon",
+      "kind": "exam"
+    },
+    {
+      "date": "2026-12-16",
+      "subjectName": "Chemistry",
+      "room": "Hall 202",
+      "rollRange": "200161-200220",
+      "shift": "Morning",
+      "kind": "exam"
+    }
+  ],
+  "pages": [
+    "seat_plan_rooms_roll_ranges.png"
+  ]
+}

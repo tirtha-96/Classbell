@@ -1,0 +1,48 @@
+{
+  "id": "matrix_days_columns--noise",
+  "synthetic": true,
+  "documentType": "weekly_class_routine",
+  "expectedEntries": [
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "09:00",
+      "endTime": "09:45",
+      "subjectName": "Bangla"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "09:00",
+      "endTime": "09:45",
+      "subjectName": "English"
+    },
+    {
+      "dayOfWeek": "TUE",
+      "startTime": "09:00",
+      "endTime": "09:45",
+      "subjectName": "Mathematics"
+    },
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "09:45",
+      "endTime": "10:30",
+      "subjectName": "Science"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "09:45",
+      "endTime": "10:30",
+      "subjectName": "History"
+    },
+    {
+      "dayOfWeek": "TUE",
+      "startTime": "09:45",
+      "endTime": "10:30",
+      "subjectName": "Geography"
+    }
+  ],
+  "pages": [
+    "matrix_days_columns--noise.png"
+  ],
+  "derivedFrom": "matrix_days_columns",
+  "degradation": "noise"
+}

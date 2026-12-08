@@ -168,6 +168,8 @@ export interface FieldDisagreement {
   read2: string | null;
 }
 
+export type ReviewTier = "info" | "amber" | "red";
+
 export interface ValidatedEntry extends Omit<RawExtractedEntry, "kind" | "needsReview"> {
   kind: "class" | "lab" | "exam";
   rawKind: RawEntryKind;
@@ -177,6 +179,7 @@ export interface ValidatedEntry extends Omit<RawExtractedEntry, "kind" | "needsR
   timeMissing: boolean;
   isBlocking: boolean;
   blockingReasons: string[];
+  reviewTier: ReviewTier;
   needsConfirmation: boolean;
   needsReview: boolean;
   fieldDisagreements: FieldDisagreement[];
@@ -202,6 +205,121 @@ export function normalizeBanglaDigits(str: string): string {
     "৫": "5", "৬": "6", "৭": "7", "৮": "8", "৯": "9",
   };
   return str.replace(/[০-৯]/g, (d) => map[d] ?? d);
+}
+
+const COMPARISON_DAY_ORDER: DayCode[] = ["SAT", "SUN", "MON", "TUE", "WED", "THU", "FRI"];
+
+const BANGLA_MONTHS: Record<string, number> = {
+  জানুয়ারি: 1, জানুয়ারি: 1, ফেব্রুয়ারি: 2, ফেব্রুয়ারি: 2, মার্চ: 3, এপ্রিল: 4,
+  মে: 5, জুন: 6, জুলাই: 7, আগস্ট: 8, সেপ্টেম্বর: 9, অক্টোবর: 10, নভেম্বর: 11, ডিসেম্বর: 12,
+};
+
+const ENGLISH_MONTHS: Record<string, number> = {
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+  may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9,
+  september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+};
+
+export function normalizeDateForComparison(raw?: string | null): string {
+  if (!raw?.trim()) return "";
+  const value = normalizeBanglaDigits(raw.trim()).replace(/[،,]/g, " ");
+  const iso = value.match(/\b(\d{4})-(\d{1,2})-(\d{1,2})\b/);
+  if (iso) return validIsoDate(Number(iso[1]), Number(iso[2]), Number(iso[3])) ?? value.toLowerCase();
+
+  const numeric = value.match(/\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b/);
+  if (numeric) return validIsoDate(Number(numeric[3]), Number(numeric[2]), Number(numeric[1])) ?? value.toLowerCase();
+
+  const english = value.match(/\b(\d{1,2})\s+([a-z]+)\.?\s+(\d{4})\b/i);
+  const englishReverse = value.match(/\b([a-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})\b/i);
+  const englishMatch = english ?? englishReverse;
+  if (englishMatch) {
+    const day = Number(english ? englishMatch[1] : englishMatch[2]);
+    const monthName = englishMatch[english ? 2 : 1].toLowerCase();
+    const year = Number(englishMatch[english ? 3 : 3]);
+    const month = ENGLISH_MONTHS[monthName];
+    if (month) return validIsoDate(year, month, day) ?? value.toLowerCase();
+  }
+
+  const banglaMonth = value.match(/(\d{1,2})\s*([ঁ-৿]+)\s*(\d{4})/);
+  if (banglaMonth) {
+    const month = BANGLA_MONTHS[banglaMonth[2]];
+    if (month) return validIsoDate(Number(banglaMonth[3]), month, Number(banglaMonth[1])) ?? value.toLowerCase();
+  }
+  return value.toLowerCase().replace(/\s+/g, " ");
+}
+
+function validIsoDate(year: number, month: number, day: number): string | null {
+  const candidate = new Date(Date.UTC(year, month - 1, day));
+  if (
+    candidate.getUTCFullYear() !== year ||
+    candidate.getUTCMonth() !== month - 1 ||
+    candidate.getUTCDate() !== day
+  ) return null;
+  return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+}
+
+export function normalizeDayForComparison(raw?: string | null): string {
+  if (!raw?.trim()) return "";
+  const expanded = expandDayCodesDetailed(raw, { allowShorthand: true, conventionConfirmed: true }).days;
+  if (expanded.length === 0) return raw.trim().toLowerCase().replace(/\s+/g, " ");
+  return COMPARISON_DAY_ORDER.filter((day) => expanded.includes(day)).join(",");
+}
+
+export function normalizeTimeForComparison(raw?: string | null): string {
+  if (!raw?.trim()) return "";
+  const parsed = parseTimeToken(raw);
+  if (!parsed) return normalizeBanglaDigits(raw.trim()).toLowerCase().replace(/\s+/g, " ");
+  return `${String(Math.floor(parsed.minutes / 60) % 24).padStart(2, "0")}:${String(parsed.minutes % 60).padStart(2, "0")}`;
+}
+
+export function normalizeRoomForComparison(raw?: string | null): string {
+  if (!raw?.trim()) return "";
+  return normalizeBanglaDigits(raw)
+    .trim()
+    .toLowerCase()
+    .replace(/[‐‑‒–—―]/g, "-")
+    .replace(/\s*-\s*/g, "-")
+    .replace(/^([a-z]+)-(?=\d)/, "$1")
+    .replace(/^([a-z]+)\s+(?=\d)/, "$1")
+    .replace(/\s+/g, " ");
+}
+
+export function normalizeCourseCodeForComparison(raw?: string | null): string {
+  if (!raw?.trim()) return "";
+  const value = normalizeBanglaDigits(raw).trim().toUpperCase().replace(/\s+/g, " ");
+  const courseCode = value.match(/^([A-Z]{2,}[A-Z0-9]*?)\s*-?\s*(\d+[A-Z]?)$/);
+  return courseCode ? `${courseCode[1]}${courseCode[2]}` : value;
+}
+
+export function normalizeGroupForComparison(raw?: string | null): string {
+  return normalizeBanglaDigits(raw ?? "").trim().replace(/\s+/g, "").toUpperCase();
+}
+
+export function normalizeRollRangeForComparison(raw?: string | null): string {
+  return normalizeBanglaDigits(raw ?? "")
+    .trim()
+    .replace(/[‐‑‒–—―]/g, "-")
+    .replace(/\s*-\s*/g, "-")
+    .replace(/\s+/g, "");
+}
+
+export function normalizedValuesEqual(
+  field: FieldDisagreement["field"],
+  read1?: string | null,
+  read2?: string | null
+): boolean {
+  const normalizers: Record<FieldDisagreement["field"], (value?: string | null) => string> = {
+    dayOfWeek: normalizeDayForComparison,
+    date: normalizeDateForComparison,
+    startTime: normalizeTimeForComparison,
+    endTime: normalizeTimeForComparison,
+    room: normalizeRoomForComparison,
+    subjectCode: normalizeCourseCodeForComparison,
+    section: normalizeGroupForComparison,
+    groupTag: normalizeGroupForComparison,
+    rollRange: normalizeRollRangeForComparison,
+  };
+  return normalizers[field](read1) === normalizers[field](read2);
 }
 
 export interface ParsedTimeToken {
@@ -750,7 +868,6 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
 
     if (!timeMissing && startMinutes >= parsedEnd) {
       reasons.push("Start time is not before end time");
-      isHardUnclear = true;
     }
     const duration = parsedEnd - startMinutes;
     if (!timeMissing && (duration < 20 || duration > 240)) {
@@ -771,14 +888,16 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
 
     if (!resolvedSubjectName) {
       reasons.push("Subject name missing");
+      blockingReasons.push("Unreadable entry");
       isHardUnclear = true;
-    } else if (trimmedCode && (!trimmedName || trimmedName.toUpperCase() === trimmedCode.toUpperCase())) {
-      reasons.push("Course code only — add full title if helpful");
     }
 
     if (typeof entry.confidence === "number" && entry.confidence < 0.6) {
-      reasons.push(`Low confidence (${Math.round(entry.confidence * 100)}%)`);
+      reasons.push(`Unreadable confidence (${Math.round(entry.confidence * 100)}%)`);
+      blockingReasons.push("Unreadable entry");
       isHardUnclear = true;
+    } else if (typeof entry.confidence === "number" && entry.confidence < 0.85) {
+      reasons.push(`Low confidence (${Math.round(entry.confidence * 100)}%)`);
     }
 
     const isExamLike =
@@ -869,6 +988,19 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
       );
 
     const verdictNeedsConfirm = entry.verdict === "uncertain" || entry.verdict === "not_in_image";
+    const reviewTier: ReviewTier =
+      blockingReasons.length > 0 || isHardUnclear || timeMissing
+        ? "red"
+        : reasons.length > 0 ||
+            Boolean(entry.needsReview) ||
+            resolvedHasAlternative ||
+            verdictNeedsConfirm ||
+            (typeof entry.confidence === "number" && entry.confidence < 0.85)
+          ? "amber"
+          : "info";
+    if (reviewTier !== "info" && (!Array.isArray(entry.box_2d) || entry.box_2d.length !== 4)) {
+      reasons.push("Source location missing — inspect the full image");
+    }
 
     validated.push({
       ...entry,
@@ -893,14 +1025,11 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
       timeMissing,
       isBlocking: blockingReasons.length > 0,
       blockingReasons,
+      reviewTier,
       needsConfirmation: verdictNeedsConfirm,
       fieldDisagreements: [],
       needsReview:
-        reasons.length > 0 ||
-        Boolean(entry.needsReview) ||
-        resolvedHasAlternative ||
-        blockingReasons.length > 0 ||
-        verdictNeedsConfirm,
+        reviewTier === "amber" || reviewTier === "red",
       reviewReason:
         [...new Set(reasons)].join("; ") ||
         (resolvedHasAlternative ? resolvedAlternativeLabel : null),
@@ -929,20 +1058,15 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
       item.hasAlternative = true;
       item.isAmbiguous = true;
       item.needsReview = true;
+      if (item.reviewTier !== "red") item.reviewTier = "amber";
       item.alternatives = Array.from(new Set([...item.alternatives, ...names.filter((n) => n !== selfLabel)]));
     }
   }
 
-  // Same-section/group overlap, duplicate-course-on-same-day, and room outlier checks
-  const roomsWithDigits = validated.filter((e) => e.room && /\d/.test(e.room)).length;
-  const dominantRoomsAreNumeric = roomsWithDigits >= 3 && roomsWithDigits >= validated.filter((e) => e.room).length * 0.6;
+  // Same-section/group overlaps and duplicate-course-on-same-day checks.
 
   for (let i = 0; i < validated.length; i++) {
     const a = validated[i];
-    if (dominantRoomsAreNumeric && a.room && (!/\d/.test(a.room) || a.room.length > 22)) {
-      a.needsReview = true;
-      a.reviewReason = [a.reviewReason, `Room format unusual (${a.room}) — verify`].filter(Boolean).join("; ");
-    }
 
     for (let j = i + 1; j < validated.length; j++) {
       const b = validated[j];
@@ -968,6 +1092,8 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
           b.isAmbiguous = true;
           a.needsReview = true;
           b.needsReview = true;
+          if (a.reviewTier !== "red") a.reviewTier = "amber";
+          if (b.reviewTier !== "red") b.reviewTier = "amber";
           const msg = `Shared lab slot (${combinedLabel}) — confirm your sub-group`;
           if (!a.reviewReason?.includes("Shared lab slot")) a.reviewReason = [a.reviewReason, msg].filter(Boolean).join("; ");
           if (!b.reviewReason?.includes("Shared lab slot")) b.reviewReason = [b.reviewReason, msg].filter(Boolean).join("; ");
@@ -985,6 +1111,8 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
           b.alternatives = Array.from(new Set([...b.alternatives, aName]));
           a.needsReview = true;
           b.needsReview = true;
+          if (a.reviewTier !== "red") a.reviewTier = "amber";
+          if (b.reviewTier !== "red") b.reviewTier = "amber";
           const altMsg = "Alternative option at same slot — keep yours";
           if (!a.reviewReason?.includes("Alternative")) a.reviewReason = [a.reviewReason, altMsg].filter(Boolean).join("; ");
           if (!b.reviewReason?.includes("Alternative")) b.reviewReason = [b.reviewReason, altMsg].filter(Boolean).join("; ");
@@ -993,6 +1121,8 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
 
         a.needsReview = true;
         b.needsReview = true;
+        if (a.reviewTier !== "red") a.reviewTier = "amber";
+        if (b.reviewTier !== "red") b.reviewTier = "amber";
         a.reviewReason = [a.reviewReason, `Overlaps with ${b.subjectName ?? "another class"}`].filter(Boolean).join("; ");
         b.reviewReason = [b.reviewReason, `Overlaps with ${a.subjectName ?? "another class"}`].filter(Boolean).join("; ");
       } else {
@@ -1003,6 +1133,8 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
         if (sameGroup && aCourseKey && aCourseKey === bCourseKey && a.kind === b.kind) {
           a.needsReview = true;
           b.needsReview = true;
+          if (a.reviewTier !== "red") a.reviewTier = "amber";
+          if (b.reviewTier !== "red") b.reviewTier = "amber";
           const dupMsg = "Appears twice on same day at different times";
           if (!a.reviewReason?.includes(dupMsg)) a.reviewReason = [a.reviewReason, dupMsg].filter(Boolean).join("; ");
           if (!b.reviewReason?.includes(dupMsg)) b.reviewReason = [b.reviewReason, dupMsg].filter(Boolean).join("; ");
@@ -1188,13 +1320,10 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
   const isExamOrSeatPlan =
     raw.documentType === "exam_routine" ||
     raw.documentType === "exam_schedule" ||
-    raw.documentType === "seat_plan" ||
-    raw.documentType === "mixed";
+    raw.documentType === "seat_plan";
 
   const hasIssuesRequiringVerification =
-    validated.length === 0 ||
     flaggedCount > 0 ||
-    warnings.length > 0 ||
     isExamOrSeatPlan ||
     validated.length >= 15 ||
     hasLowConfidence;
@@ -1243,15 +1372,17 @@ export function diffExtractionCalls(
         (e2, j) =>
           !used2.has(j) &&
           (e2.sourceText ?? "").trim().toLowerCase() === src1 &&
-          ((e2.dayOfWeek && e2.dayOfWeek === e1.dayOfWeek) || (e2.date && e2.date === e1.date) || (!e1.dayOfWeek && !e1.date))
+          ((e2.dayOfWeek && normalizedValuesEqual("dayOfWeek", e2.dayOfWeek, e1.dayOfWeek)) ||
+            (e2.date && normalizedValuesEqual("date", e2.date, e1.date)) ||
+            (!e1.dayOfWeek && !e1.date))
       );
       if (m >= 0) return m;
     }
-    const key1 = `${e1.dayOfWeek ?? e1.date ?? ""}|${(e1.subjectCode ?? e1.subjectName ?? "").trim().toLowerCase()}|${(e1.section ?? "").toLowerCase()}`;
+    const key1 = `${e1.dayOfWeek ?? normalizeDateForComparison(e1.date)}|${normalizeCourseCodeForComparison(e1.subjectCode ?? e1.subjectName)}|${normalizeGroupForComparison(e1.section)}`;
     const m2 = call2Entries.findIndex(
       (e2, j) =>
         !used2.has(j) &&
-        `${e2.dayOfWeek ?? e2.date ?? ""}|${(e2.subjectCode ?? e2.subjectName ?? "").trim().toLowerCase()}|${(e2.section ?? "").toLowerCase()}` === key1
+        `${e2.dayOfWeek ?? normalizeDateForComparison(e2.date)}|${normalizeCourseCodeForComparison(e2.subjectCode ?? e2.subjectName)}|${normalizeGroupForComparison(e2.section)}` === key1
     );
     if (m2 >= 0) return m2;
 
@@ -1274,6 +1405,7 @@ export function diffExtractionCalls(
         ...e1,
         needsConfirmation: true,
         needsReview: true,
+        reviewTier: e1.reviewTier === "red" ? "red" : "amber",
         reviewReason: [e1.reviewReason, "Only detected in first read — please verify"].filter(Boolean).join("; "),
       };
     }
@@ -1282,42 +1414,56 @@ export function diffExtractionCalls(
     const e2 = call2Entries[matchIdx];
     const diffs: FieldDisagreement[] = [];
 
-    const norm = (v?: string | null) => (v ?? "").trim();
+    const raw = (v?: string | null) => (v ?? "").trim();
+    const timeValue = (entry: ValidatedEntry, minutes: number) =>
+      entry.timeMissing ? null : formatMinutesHHmm(minutes);
 
-    if ((e1.dayOfWeek ?? null) !== (e2.dayOfWeek ?? null)) {
+    if (!normalizedValuesEqual("dayOfWeek", e1.dayOfWeek, e2.dayOfWeek)) {
       diffs.push({ field: "dayOfWeek", read1: e1.dayOfWeek ?? null, read2: e2.dayOfWeek ?? null });
     }
-    if (norm(e1.date) !== norm(e2.date)) {
-      diffs.push({ field: "date", read1: norm(e1.date) || null, read2: norm(e2.date) || null });
+    if (!normalizedValuesEqual("date", e1.date, e2.date)) {
+      diffs.push({ field: "date", read1: raw(e1.date) || null, read2: raw(e2.date) || null });
     }
-    if (e1.startMinutes !== e2.startMinutes) {
+    if (
+      !normalizedValuesEqual(
+        "startTime",
+        timeValue(e1, e1.startMinutes),
+        timeValue(e2, e2.startMinutes)
+      )
+    ) {
       diffs.push({
         field: "startTime",
         read1: e1.timeMissing ? null : formatMinutes12h(e1.startMinutes),
         read2: e2.timeMissing ? null : formatMinutes12h(e2.startMinutes),
       });
     }
-    if (e1.endMinutes !== e2.endMinutes) {
+    if (
+      !normalizedValuesEqual(
+        "endTime",
+        timeValue(e1, e1.endMinutes),
+        timeValue(e2, e2.endMinutes)
+      )
+    ) {
       diffs.push({
         field: "endTime",
         read1: e1.timeMissing ? null : formatMinutes12h(e1.endMinutes),
         read2: e2.timeMissing ? null : formatMinutes12h(e2.endMinutes),
       });
     }
-    if (norm(e1.room).toLowerCase() !== norm(e2.room).toLowerCase()) {
-      diffs.push({ field: "room", read1: norm(e1.room) || null, read2: norm(e2.room) || null });
+    if (!normalizedValuesEqual("room", e1.room, e2.room)) {
+      diffs.push({ field: "room", read1: raw(e1.room) || null, read2: raw(e2.room) || null });
     }
-    if (norm(e1.subjectCode).toUpperCase() !== norm(e2.subjectCode).toUpperCase()) {
-      diffs.push({ field: "subjectCode", read1: norm(e1.subjectCode) || null, read2: norm(e2.subjectCode) || null });
+    if (!normalizedValuesEqual("subjectCode", e1.subjectCode, e2.subjectCode)) {
+      diffs.push({ field: "subjectCode", read1: raw(e1.subjectCode) || null, read2: raw(e2.subjectCode) || null });
     }
-    if (norm(e1.section).toUpperCase() !== norm(e2.section).toUpperCase()) {
-      diffs.push({ field: "section", read1: norm(e1.section) || null, read2: norm(e2.section) || null });
+    if (!normalizedValuesEqual("section", e1.section, e2.section)) {
+      diffs.push({ field: "section", read1: raw(e1.section) || null, read2: raw(e2.section) || null });
     }
-    if (norm(e1.groupTag).toUpperCase() !== norm(e2.groupTag).toUpperCase()) {
-      diffs.push({ field: "groupTag", read1: norm(e1.groupTag) || null, read2: norm(e2.groupTag) || null });
+    if (!normalizedValuesEqual("groupTag", e1.groupTag, e2.groupTag)) {
+      diffs.push({ field: "groupTag", read1: raw(e1.groupTag) || null, read2: raw(e2.groupTag) || null });
     }
-    if (norm(e1.rollRange) !== norm(e2.rollRange)) {
-      diffs.push({ field: "rollRange", read1: norm(e1.rollRange) || null, read2: norm(e2.rollRange) || null });
+    if (!normalizedValuesEqual("rollRange", e1.rollRange, e2.rollRange)) {
+      diffs.push({ field: "rollRange", read1: raw(e1.rollRange) || null, read2: raw(e2.rollRange) || null });
     }
 
     const verdictUncertain = e2.verdict === "uncertain" || e2.verdict === "not_in_image";
@@ -1348,6 +1494,7 @@ export function diffExtractionCalls(
       box_2d: e1.box_2d?.length === 4 ? e1.box_2d : e2.box_2d ?? null,
       needsConfirmation: true,
       needsReview: true,
+      reviewTier: e1.reviewTier === "red" ? "red" : "amber",
       fieldDisagreements: diffs,
       reviewReason: [
         e1.reviewReason,
@@ -1366,6 +1513,7 @@ export function diffExtractionCalls(
         ...e2,
         needsConfirmation: true,
         needsReview: true,
+        reviewTier: e2.reviewTier === "red" ? "red" : "amber",
         reviewReason: [e2.reviewReason, "Added during second-pass check — please confirm"].filter(Boolean).join("; "),
       });
     }
@@ -1415,6 +1563,7 @@ export function diffExtractionCalls(
           ...mv,
           needsConfirmation: true,
           needsReview: true,
+          reviewTier: mv.reviewTier === "red" ? "red" : "amber",
         });
       }
     }

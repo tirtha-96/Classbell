@@ -1,0 +1,34 @@
+{
+  "id": "university_list_st_header",
+  "synthetic": true,
+  "documentType": "weekly_class_routine",
+  "expectedEntries": [
+    {
+      "dayOfWeek": "ST",
+      "startTime": "08:00",
+      "endTime": "09:20",
+      "subjectCode": "CSE 2101",
+      "subjectName": "Data Structures",
+      "room": "7A01"
+    },
+    {
+      "dayOfWeek": "MW",
+      "startTime": "14:00",
+      "endTime": "15:20",
+      "subjectCode": "CSE 3202",
+      "subjectName": "Database Lab",
+      "room": "7A04"
+    },
+    {
+      "dayOfWeek": "RA",
+      "startTime": "11:00",
+      "endTime": "12:20",
+      "subjectCode": "MAT 2101",
+      "subjectName": "Linear Algebra",
+      "room": "7A03"
+    }
+  ],
+  "pages": [
+    "university_list_st_header.png"
+  ]
+}

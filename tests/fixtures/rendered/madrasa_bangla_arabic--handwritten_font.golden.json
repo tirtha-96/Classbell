@@ -1,0 +1,40 @@
+{
+  "id": "madrasa_bangla_arabic--handwritten_font",
+  "synthetic": true,
+  "documentType": "weekly_class_routine",
+  "expectedEntries": [
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "09:00",
+      "endTime": "09:45",
+      "subjectName": "কুরআন মাজীদ",
+      "room": "১০১"
+    },
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "09:45",
+      "endTime": "10:30",
+      "subjectName": "হাদীস",
+      "room": "১০১"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "10:30",
+      "endTime": "11:15",
+      "subjectName": "ফিকহ",
+      "room": "১০২"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "11:15",
+      "endTime": "12:00",
+      "subjectName": "আরবি",
+      "room": "১০২"
+    }
+  ],
+  "pages": [
+    "madrasa_bangla_arabic--handwritten_font.png"
+  ],
+  "derivedFrom": "madrasa_bangla_arabic",
+  "degradation": "handwritten_font"
+}

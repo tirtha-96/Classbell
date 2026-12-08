@@ -1,0 +1,46 @@
+{
+  "id": "period_table_no_time_legend",
+  "synthetic": true,
+  "documentType": "weekly_class_routine",
+  "expectedEntries": [
+    {
+      "dayOfWeek": "SUN",
+      "periodNumber": 1,
+      "subjectName": "Bangla",
+      "timeMissing": true
+    },
+    {
+      "dayOfWeek": "SUN",
+      "periodNumber": 2,
+      "subjectName": "Mathematics",
+      "timeMissing": true
+    },
+    {
+      "dayOfWeek": "SUN",
+      "periodNumber": 3,
+      "subjectName": "Science",
+      "timeMissing": true
+    },
+    {
+      "dayOfWeek": "MON",
+      "periodNumber": 1,
+      "subjectName": "English",
+      "timeMissing": true
+    },
+    {
+      "dayOfWeek": "MON",
+      "periodNumber": 2,
+      "subjectName": "History",
+      "timeMissing": true
+    },
+    {
+      "dayOfWeek": "MON",
+      "periodNumber": 3,
+      "subjectName": "Geography",
+      "timeMissing": true
+    }
+  ],
+  "pages": [
+    "period_table_no_time_legend.png"
+  ]
+}

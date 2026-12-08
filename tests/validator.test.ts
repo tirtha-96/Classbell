@@ -4,6 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   diffExtractionCalls,
   expandDayCodes,
+  normalizedValuesEqual,
   parseTimeMinutes,
   validateExtractedRoutine,
   type RawExtractedRoutine,
@@ -13,6 +14,12 @@ const vectorsPath = path.resolve(process.cwd(), "tests/fixtures/shared-vectors.j
 const vectors = JSON.parse(fs.readFileSync(vectorsPath, "utf8")) as {
   timeVectors: Array<{ label: string; input: string; expectedMinutes: number }>;
   dayVectors: Array<{ label: string; input: string; expectedDays: string[] }>;
+  normalizationVectors: Array<{
+    field: "dayOfWeek" | "date" | "startTime" | "endTime" | "room" | "subjectCode" | "section" | "groupTag" | "rollRange";
+    left: string;
+    right: string;
+    equal: boolean;
+  }>;
   routineVectors: Array<{
     name: string;
     routine: RawExtractedRoutine;
@@ -40,6 +47,14 @@ describe("Shared day-code expansion vectors", () => {
     expect(expandDayCodes("MAT 2101")).toEqual([]);
     expect(expandDayCodes("Software Engineering")).toEqual([]);
   });
+});
+
+describe("Shared normalized-diff vectors", () => {
+  for (const vector of vectors.normalizationVectors) {
+    it(`normalizes ${vector.field}: "${vector.left}" vs "${vector.right}"`, () => {
+      expect(normalizedValuesEqual(vector.field, vector.left, vector.right)).toBe(vector.equal);
+    });
+  }
 });
 
 describe("Shared routine validator vectors", () => {
@@ -93,7 +108,7 @@ describe("Shared routine validator vectors", () => {
     });
   }
 
-  it("flags amber rules: end<=start, duplicate course same day, room outlier, gap day, code-only", () => {
+  it("flags amber rules without escalating harmless room labels or code-only titles", () => {
     const report = validateExtractedRoutine({
       documentType: "weekly_class_routine",
       entries: [
@@ -103,7 +118,7 @@ describe("Shared routine validator vectors", () => {
           startTime: "10:00",
           endTime: "09:00", // end <= start
           subjectCode: "CSE 101",
-          subjectName: "CSE 101", // code with no descriptive name
+          subjectName: "CSE 101",
           room: "301",
           confidence: 0.95,
           needsReview: false,
@@ -115,7 +130,7 @@ describe("Shared routine validator vectors", () => {
           endTime: "12:00",
           subjectCode: "CSE 101",
           subjectName: "CSE 101", // same course twice on same day
-          room: "Auditorium", // room format outlier compared to numeric rooms
+          room: "Auditorium",
           confidence: 0.95,
           needsReview: false,
         },
@@ -144,9 +159,9 @@ describe("Shared routine validator vectors", () => {
 
     expect(report.flaggedCount).toBeGreaterThanOrEqual(2);
     expect(report.entries[0].reviewReason).toContain("Start time is not before end time");
-    expect(report.entries[0].reviewReason).toContain("Course code only");
     expect(report.entries[1].reviewReason).toContain("Appears twice on same day");
-    expect(report.entries[1].reviewReason).toContain("Room format unusual");
+    expect(report.entries[1].reviewTier).toBe("amber");
+    expect(report.entries[1].room).toBe("Auditorium");
     expect(report.warnings.some((w) => w.includes("Gap day detected: Monday"))).toBe(true);
   });
 
@@ -170,6 +185,48 @@ describe("Shared routine validator vectors", () => {
 
     expect(report.blockingCount).toBe(0);
     expect(report.isPhotoUnclear).toBe(false);
+  });
+
+  it("keeps harmless labels informational and reserves amber/red for actionable review", () => {
+    const report = validateExtractedRoutine({
+      documentType: "weekly_class_routine",
+      entries: [
+        {
+          kind: "class",
+          dayOfWeek: "SUN",
+          startTime: "09:00",
+          endTime: "10:00",
+          subjectName: "Physics",
+          room: "Physics Lab",
+          sourceText: "Physics Lab",
+          confidence: 0.95,
+        },
+        {
+          kind: "class",
+          dayOfWeek: "MON",
+          startTime: "10:00",
+          endTime: "11:00",
+          subjectName: "Chemistry",
+          room: "Gallery 1",
+          sourceText: "Gallery 1",
+          confidence: 0.84,
+        },
+        {
+          kind: "class",
+          startTime: "11:00",
+          endTime: "12:00",
+          subjectName: "Biology",
+          confidence: 0.95,
+        },
+      ],
+    });
+
+    expect(report.entries.map((entry) => entry.reviewTier)).toEqual(["info", "amber", "red"]);
+    expect(report.flaggedCount).toBe(2);
+    expect(report.blockingCount).toBe(1);
+    expect(report.entries[0].needsReview).toBe(false);
+    expect(report.entries[1].isBlocking).toBe(false);
+    expect(report.entries[2].isBlocking).toBe(true);
   });
 
   it("diffs Call 1 vs Call 2 per field and preserves both candidates when they disagree", () => {
@@ -211,12 +268,57 @@ describe("Shared routine validator vectors", () => {
 
     const merged = diffExtractionCalls(call1.entries, call2.entries);
     expect(merged[0].needsConfirmation).toBe(true);
+    expect(merged[0].reviewTier).toBe("amber");
     expect(merged[0].fieldDisagreements).toEqual(
       expect.arrayContaining([
         { field: "startTime", read1: "10:00 AM", read2: "11:00 AM" },
         { field: "room", read1: "7A01", read2: "7A04" },
       ])
     );
+  });
+
+  it("does not flag equivalent normalized dates, times, rooms, codes, sections, groups, or rolls", () => {
+    const makeEntry = (overrides: Partial<RawExtractedRoutine["entries"][number]>) =>
+      validateExtractedRoutine({
+        documentType: "seat_plan",
+        entries: [
+          {
+            kind: "exam",
+            dayOfWeek: "TUE",
+            date: "2026-12-15",
+            startTime: "16:00",
+            endTime: "17:00",
+            subjectCode: "CSE 3202",
+            subjectName: "Database Systems",
+            room: "R-501",
+            section: "A",
+            groupTag: "A1/B1",
+            rollRange: "200101-200160",
+            sourceText: "CSE 3202 Tue 16:00",
+            confidence: 0.95,
+            ...overrides,
+          },
+        ],
+      }).entries;
+
+    const call1 = makeEntry({});
+    const call2 = makeEntry({
+      dayOfWeek: "মঙ্গলবার",
+      date: "১৫ ডিসেম্বর ২০২৬",
+      startTime: "04:00 PM",
+      endTime: "5:00 PM",
+      subjectCode: "CSE3202",
+      room: "r ৫০১",
+      section: "a",
+      groupTag: "a1 / b1",
+      rollRange: "২০০১০১ – ২০০১৬০",
+    });
+
+    const result = diffExtractionCalls(call1, call2);
+    expect(result).toHaveLength(1);
+    expect(result[0].needsConfirmation).not.toBe(true);
+    expect(result[0].reviewTier).toBe("info");
+    expect(result[0].fieldDisagreements).toEqual([]);
   });
 
   it("supports new schema fields: legends.periodMap, documentIssues, break filtering, alternativeGroup, weekParity, exam_routine, not_a_routine, verdict & missedEntries", () => {
@@ -347,5 +449,3 @@ describe("Shared routine validator vectors", () => {
     expect(EXTRACTION_PROMPT).not.toContain("Fields to ensure exist in the schema");
   });
 });
-
-

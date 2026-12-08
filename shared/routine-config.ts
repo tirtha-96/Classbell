@@ -5,6 +5,10 @@
  */
 
 export const MODEL_CONFIG = {
+  roles: {
+    call1: "gemini-4-hydrogen",
+    call2: "gemini-3.1-flash-lite",
+  },
   fallbackOrder: ["gemini-4-hydrogen", "gemini-3.1-flash-lite"] as const,
   thinkingLevels: {
     "gemini-4-hydrogen": "LOW",

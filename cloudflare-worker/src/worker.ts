@@ -158,7 +158,8 @@ async function callGeminiWithFallback(
   env: Env,
   systemInstruction: string,
   parts: Array<Record<string, unknown>>,
-  useSimpleSchema = false
+  useSimpleSchema = false,
+  preferredModel: string = MODEL_CONFIG.roles.call1
 ): Promise<{ modelUsed: string; payload: unknown; finishReason?: string }> {
   let lastErrorStatus = 500;
   let lastErrorCode = "UPSTREAM_FAILED";
@@ -183,14 +184,15 @@ async function callGeminiWithFallback(
     : RESPONSE_SCHEMA;
 
   const candidates: string[] = [];
-  for (const modelId of MODEL_CONFIG.fallbackOrder) {
+  const orderedModels = [preferredModel, ...MODEL_CONFIG.fallbackOrder.filter((model) => model !== preferredModel)];
+  for (const modelId of orderedModels) {
     const cooldownRaw = await storeGet(env, `cooldown:${modelId}`);
     const until = cooldownRaw ? Number(cooldownRaw) : 0;
     if (until <= now) {
       candidates.push(modelId);
     }
   }
-  const ordered = candidates.length > 0 ? candidates : [...MODEL_CONFIG.fallbackOrder];
+  const ordered = candidates.length > 0 ? candidates : orderedModels;
 
   for (const modelId of ordered) {
     const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelId}:generateContent`;
@@ -241,9 +243,14 @@ async function callGeminiWithFallback(
         const rawText = result.candidates?.[0]?.content?.parts?.[0]?.text ?? "{}";
         try {
           const parsed = JSON.parse(rawText);
-          if (finishReason === "MAX_TOKENS" && tokenBudget < 16384 && attempt < 2) {
-            tokenBudget = 16384;
-            continue;
+          if (finishReason === "MAX_TOKENS") {
+            if (tokenBudget < 16384) {
+              tokenBudget = 16384;
+              continue;
+            }
+            lastErrorStatus = 502;
+            lastErrorCode = "MAX_TOKENS";
+            break;
           }
           return { modelUsed: modelId, payload: parsed, finishReason };
         } catch {
@@ -261,7 +268,7 @@ async function callGeminiWithFallback(
       if (response.status === 400 && !useSimpleSchema) {
         const errText = await response.text();
         if (/schema|constraint|too many states|invalid_argument/i.test(errText)) {
-          return callGeminiWithFallback(env, systemInstruction, parts, true);
+          return callGeminiWithFallback(env, systemInstruction, parts, true, preferredModel);
         }
         lastErrorCode = "MODEL_REQUEST_FAILED";
         break;
@@ -285,8 +292,8 @@ async function callGeminiWithFallback(
 
       if (response.status === 503 || response.status === 500 || response.status === 502) {
         lastErrorCode = "UPSTREAM_UNAVAILABLE";
-        if (attempt === 0) {
-          await sleepWithJitter(0);
+        if (attempt < 2) {
+          await sleepWithJitter(attempt);
           continue;
         }
         await storePut(env, `cooldown:${modelId}`, String(Date.now() + MODEL_CONFIG.cooldownSeconds * 1000), 120);
@@ -305,6 +312,99 @@ async function callGeminiWithFallback(
   }
 
   throw { status: lastErrorStatus, code: lastErrorCode };
+}
+
+async function extractWithRecovery(
+  env: Env,
+  systemInstruction: string,
+  parts: Array<Record<string, unknown>>,
+  images: Array<{ mimeType: string; base64: string; pageIndex?: number }>,
+  preferredModel: string
+): Promise<{ modelUsed: string; payload: Record<string, unknown>; partialReview: boolean }> {
+  try {
+    const result = await callGeminiWithFallback(env, systemInstruction, parts, false, preferredModel);
+    if (!result.payload || typeof result.payload !== "object" || Array.isArray(result.payload)) {
+      throw { status: 502, code: "INVALID_MODEL_JSON" };
+    }
+    return {
+      modelUsed: result.modelUsed,
+      payload: result.payload as Record<string, unknown>,
+      partialReview: false,
+    };
+  } catch (error) {
+    const code = (error as { code?: string })?.code;
+    if (code !== "MAX_TOKENS" && code !== "INVALID_MODEL_JSON") throw error;
+
+    const textParts = parts.filter((part) => !("inlineData" in part));
+    const slices: Array<{
+      pageIndex?: number;
+      image?: { mimeType: string; base64: string; pageIndex?: number };
+      note: string;
+    }> = images.length > 1
+      ? images.map((image, index) => ({
+          pageIndex: image.pageIndex ?? index,
+          image,
+          note: `Extract only entries from pageIndex=${image.pageIndex ?? index}.`,
+        }))
+      : [
+          { note: "Extract only entries for Saturday, Sunday, Monday, Tuesday (first half of week or rows)." },
+          { note: "Extract only entries for Wednesday, Thursday, Friday (second half of week or rows)." },
+        ];
+
+    let base: Record<string, unknown> | null = null;
+    let modelUsed = preferredModel;
+    const entries: Array<Record<string, unknown>> = [];
+    for (const slice of slices) {
+      const imageParts = slice.image
+        ? [{ inlineData: { mimeType: slice.image.mimeType || "image/jpeg", data: slice.image.base64 } }]
+        : parts.filter((part) => "inlineData" in part);
+      const recovered = await callGeminiWithFallback(
+        env,
+        systemInstruction,
+        [
+          ...imageParts,
+          ...textParts,
+          { text: `${slice.note} Do not include entries outside this slice. Keep the full schema.` },
+        ],
+        false,
+        preferredModel
+      );
+      if (!recovered.payload || typeof recovered.payload !== "object" || Array.isArray(recovered.payload)) {
+        throw { status: 502, code: "INVALID_MODEL_JSON" };
+      }
+      const data = recovered.payload as Record<string, unknown>;
+      if (!base) base = data;
+      modelUsed = recovered.modelUsed;
+      const recoveredEntries = Array.isArray(data.entries)
+        ? data.entries as Array<Record<string, unknown>>
+        : [];
+      for (const entry of recoveredEntries) {
+        entries.push({
+          ...entry,
+          ...(slice.pageIndex === undefined ? {} : { pageIndex: entry.pageIndex ?? slice.pageIndex }),
+          needsReview: true,
+          reviewReason: [entry.reviewReason, "Partial extraction recovery — please review this entry"]
+            .filter(Boolean)
+            .join("; "),
+        });
+      }
+    }
+
+    const message = "Partial extraction recovered by splitting the routine. Please review every entry and check for missed rows.";
+    const warnings = Array.isArray(base?.warnings) ? base.warnings as string[] : [];
+    const issues = Array.isArray(base?.documentIssues) ? base.documentIssues as string[] : [];
+    return {
+      modelUsed,
+      partialReview: true,
+      payload: {
+        ...(base ?? { documentType: "unknown" }),
+        entries,
+        warnings: [...warnings, message],
+        documentIssues: [...issues, message],
+        partialReview: true,
+      },
+    };
+  }
 }
 
 export default {
@@ -355,7 +455,7 @@ export default {
       }
 
       const body = JSON.parse(rawText) as {
-        images?: Array<{ mimeType: string; base64: string }>;
+        images?: Array<{ mimeType: string; base64: string; pageIndex?: number }>;
         today?: string;
         routineTypeHint?: "auto" | "weekly" | "exam";
         previousJson?: unknown;
@@ -436,7 +536,7 @@ export default {
         const parts: Array<Record<string, unknown>> = [];
         images.forEach((img, idx) => {
           if (images.length > 1) {
-            parts.push({ text: `Page ${idx + 1} of ${images.length} (pageIndex=${idx}):` });
+            parts.push({ text: `Page ${idx + 1} of ${images.length} (pageIndex=${img.pageIndex ?? idx}):` });
           }
           parts.push({
             inlineData: {
@@ -458,11 +558,18 @@ export default {
           parts.push({ text: hintText });
         }
 
-        const { modelUsed, payload } = await callGeminiWithFallback(env, systemInstruction, parts);
-        const responseJson = JSON.stringify({ modelUsed, result: payload });
+        const preferredModel = isVerify ? MODEL_CONFIG.roles.call2 : MODEL_CONFIG.roles.call1;
+        const { modelUsed, payload, partialReview } = await extractWithRecovery(
+          env,
+          systemInstruction,
+          parts,
+          images,
+          preferredModel
+        );
+        const responseJson = JSON.stringify({ modelUsed, result: payload, partialReview });
 
         await storePut(env, `result:${cacheKey}`, responseJson, 60 * 60 * 24 * 7);
-        return jsonResponse({ modelUsed, result: payload });
+        return jsonResponse({ modelUsed, result: payload, partialReview });
       } finally {
         if (inFlightKey && (env.CLASSBELL_CACHE || env.CLASSBELL_DB)) {
           await storeDelete(env, inFlightKey);

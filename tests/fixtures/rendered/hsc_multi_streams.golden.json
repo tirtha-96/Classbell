@@ -1,0 +1,58 @@
+{
+  "id": "hsc_multi_streams",
+  "synthetic": true,
+  "documentType": "weekly_class_routine",
+  "expectedEntries": [
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "09:00",
+      "endTime": "10:00",
+      "subjectName": "Physics",
+      "section": "A",
+      "stream": "Science"
+    },
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "09:00",
+      "endTime": "10:00",
+      "subjectName": "History",
+      "section": "B",
+      "stream": "Humanities"
+    },
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "09:00",
+      "endTime": "10:00",
+      "subjectName": "Accounting",
+      "section": "C",
+      "stream": "Business Studies"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "10:00",
+      "endTime": "11:00",
+      "subjectName": "Chemistry",
+      "section": "A",
+      "stream": "Science"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "10:00",
+      "endTime": "11:00",
+      "subjectName": "Civics",
+      "section": "B",
+      "stream": "Humanities"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "10:00",
+      "endTime": "11:00",
+      "subjectName": "Finance",
+      "section": "C",
+      "stream": "Business Studies"
+    }
+  ],
+  "pages": [
+    "hsc_multi_streams.png"
+  ]
+}

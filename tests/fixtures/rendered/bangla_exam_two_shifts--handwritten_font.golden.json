@@ -1,0 +1,28 @@
+{
+  "id": "bangla_exam_two_shifts--handwritten_font",
+  "synthetic": true,
+  "documentType": "exam_routine",
+  "expectedEntries": [
+    {
+      "date": "2026-12-15",
+      "startTime": "10:00",
+      "endTime": "13:00",
+      "subjectName": "পদার্থবিজ্ঞান",
+      "shift": "১ম শিফট",
+      "kind": "exam"
+    },
+    {
+      "date": "2026-12-15",
+      "startTime": "14:00",
+      "endTime": "17:00",
+      "subjectName": "হিসাববিজ্ঞান",
+      "shift": "২য় শিফট",
+      "kind": "exam"
+    }
+  ],
+  "pages": [
+    "bangla_exam_two_shifts--handwritten_font.png"
+  ],
+  "derivedFrom": "bangla_exam_two_shifts",
+  "degradation": "handwritten_font"
+}

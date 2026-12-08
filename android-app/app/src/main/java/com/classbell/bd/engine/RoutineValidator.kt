@@ -1,6 +1,8 @@
 package com.classbell.bd.engine
 
 import java.util.Locale
+import java.time.LocalDate
+import java.time.format.DateTimeFormatter
 import kotlin.math.abs
 
 data class ParsedTimeToken(
@@ -31,6 +33,7 @@ data class ValidatedEntry(
     val timeMissing: Boolean,
     val isBlocking: Boolean,
     val blockingReasons: List<String>,
+    val reviewTier: String = "info",
     val isBiweekly: Boolean,
     val hasAlternative: Boolean,
     val needsConfirmation: Boolean,
@@ -87,6 +90,105 @@ object RoutineValidator {
 
     fun normalizeDigits(input: String): String =
         input.map { banglaDigits[it] ?: it }.joinToString("")
+
+    private val comparisonDayOrder = listOf("SAT", "SUN", "MON", "TUE", "WED", "THU", "FRI")
+    private val englishMonths = mapOf(
+        "jan" to 1, "january" to 1, "feb" to 2, "february" to 2, "mar" to 3, "march" to 3,
+        "apr" to 4, "april" to 4, "may" to 5, "jun" to 6, "june" to 6, "jul" to 7, "july" to 7,
+        "aug" to 8, "august" to 8, "sep" to 9, "sept" to 9, "september" to 9, "oct" to 10,
+        "october" to 10, "nov" to 11, "november" to 11, "dec" to 12, "december" to 12
+    )
+    private val banglaMonths = mapOf(
+        "জানুয়ারি" to 1, "জানুয়ারি" to 1, "ফেব্রুয়ারি" to 2, "ফেব্রুয়ারি" to 2, "মার্চ" to 3,
+        "এপ্রিল" to 4, "মে" to 5, "জুন" to 6, "জুলাই" to 7, "আগস্ট" to 8, "সেপ্টেম্বর" to 9,
+        "অক্টোবর" to 10, "নভেম্বর" to 11, "ডিসেম্বর" to 12
+    )
+
+    private fun isoDate(year: Int, month: Int, day: Int): String? =
+        runCatching { LocalDate.of(year, month, day).format(DateTimeFormatter.ISO_LOCAL_DATE) }.getOrNull()
+
+    fun normalizeDateForComparison(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        val value = normalizeDigits(raw.trim()).replace(Regex("""[،,]"""), " ")
+        Regex("""\b(\d{4})-(\d{1,2})-(\d{1,2})\b""").find(value)?.let { m ->
+            return isoDate(m.groupValues[1].toInt(), m.groupValues[2].toInt(), m.groupValues[3].toInt())
+                ?: value.lowercase(Locale.US)
+        }
+        Regex("""\b(\d{1,2})[./-](\d{1,2})[./-](\d{4})\b""").find(value)?.let { m ->
+            return isoDate(m.groupValues[3].toInt(), m.groupValues[2].toInt(), m.groupValues[1].toInt())
+                ?: value.lowercase(Locale.US)
+        }
+        val english = Regex("""\b(\d{1,2})\s+([a-z]+)\.?\s+(\d{4})\b""", RegexOption.IGNORE_CASE).find(value)
+        val englishReverse = Regex("""\b([a-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})\b""", RegexOption.IGNORE_CASE).find(value)
+        (english ?: englishReverse)?.let { m ->
+            val day = (if (english != null) m.groupValues[1] else m.groupValues[2]).toInt()
+            val monthName = (if (english != null) m.groupValues[2] else m.groupValues[1]).lowercase(Locale.US)
+            englishMonths[monthName]?.let { month ->
+                return isoDate(m.groupValues[3].toInt(), month, day) ?: value.lowercase(Locale.US)
+            }
+        }
+        Regex("""(\d{1,2})\s*([ঁ-৿]+)\s*(\d{4})""").find(value)?.let { m ->
+            banglaMonths[m.groupValues[2]]?.let { month ->
+                return isoDate(m.groupValues[3].toInt(), month, m.groupValues[1].toInt())
+                    ?: value.lowercase(Locale.US)
+            }
+        }
+        return value.lowercase(Locale.US).replace(Regex("""\s+"""), " ")
+    }
+
+    fun normalizeDayForComparison(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        val expanded = expandDayCodesDetailed(raw, true, true).days
+        if (expanded.isEmpty()) return raw.trim().lowercase(Locale.US).replace(Regex("""\s+"""), " ")
+        return comparisonDayOrder.filter { expanded.contains(it) }.joinToString(",")
+    }
+
+    fun normalizeTimeForComparison(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        val parsed = parseTimeToken(raw)
+            ?: return normalizeDigits(raw.trim()).lowercase(Locale.US).replace(Regex("""\s+"""), " ")
+        return "%02d:%02d".format(Locale.US, parsed.minutes / 60 % 24, parsed.minutes % 60)
+    }
+
+    fun normalizeRoomForComparison(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return normalizeDigits(raw.trim()).lowercase(Locale.US)
+            .replace(Regex("""[‐‑‒–—―]"""), "-")
+            .replace(Regex("""\s*-\s*"""), "-")
+            .replace(Regex("""^([a-z]+)-(?=\d)"""), "$1")
+            .replace(Regex("""^([a-z]+)\s+(?=\d)"""), "$1")
+            .replace(Regex("""\s+"""), " ")
+    }
+
+    fun normalizeCourseCodeForComparison(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        val value = normalizeDigits(raw.trim()).uppercase(Locale.US).replace(Regex("""\s+"""), " ")
+        val match = Regex("""^([A-Z]{2,}[A-Z0-9]*?)\s*-?\s*(\d+[A-Z]?)$""").matchEntire(value)
+        return if (match != null) match.groupValues[1] + match.groupValues[2] else value
+    }
+
+    fun normalizeGroupForComparison(raw: String?): String =
+        normalizeDigits(raw.orEmpty()).trim().replace(Regex("""\s+"""), "").uppercase(Locale.US)
+
+    fun normalizeRollRangeForComparison(raw: String?): String =
+        normalizeDigits(raw.orEmpty()).trim()
+            .replace(Regex("""[‐‑‒–—―]"""), "-")
+            .replace(Regex("""\s*-\s*"""), "-")
+            .replace(Regex("""\s+"""), "")
+
+    fun normalizedValuesEqual(field: String, read1: String?, read2: String?): Boolean {
+        val normalizer: (String?) -> String = when (field) {
+            "dayOfWeek" -> ::normalizeDayForComparison
+            "date" -> ::normalizeDateForComparison
+            "startTime", "endTime" -> ::normalizeTimeForComparison
+            "room" -> ::normalizeRoomForComparison
+            "subjectCode" -> ::normalizeCourseCodeForComparison
+            "section", "groupTag" -> ::normalizeGroupForComparison
+            "rollRange" -> ::normalizeRollRangeForComparison
+            else -> { it -> it.orEmpty().trim() }
+        }
+        return normalizer(read1) == normalizer(read2)
+    }
 
     fun parseTimeToken(raw: String?): ParsedTimeToken? {
         if (raw.isNullOrBlank()) return null
@@ -389,7 +491,6 @@ object RoutineValidator {
 
             if (!timeMissing && safeStart >= parsedEnd) {
                 reasons.add("Start time is not before end time")
-                isHardUnclear = true
             }
             val duration = parsedEnd - safeStart
             if (!timeMissing && (duration < 20 || duration > 240)) {
@@ -405,14 +506,16 @@ object RoutineValidator {
 
             if (resolvedName == null) {
                 reasons.add("Subject name missing")
+                blockingReasons.add("Unreadable entry")
                 isHardUnclear = true
-            } else if (trimmedCode.isNotEmpty() && (trimmedName.isEmpty() || trimmedName.equals(trimmedCode, ignoreCase = true))) {
-                reasons.add("Course code only — add full title if helpful")
             }
 
             if (entry.confidence < 0.6) {
-                reasons.add("Low confidence (${(entry.confidence * 100).toInt()}%)")
+                reasons.add("Unreadable confidence (${(entry.confidence * 100).toInt()}%)")
+                blockingReasons.add("Unreadable entry")
                 isHardUnclear = true
+            } else if (entry.confidence < 0.85) {
+                reasons.add("Low confidence (${(entry.confidence * 100).toInt()}%)")
             }
 
             val isExamLike = raw.documentType == "exam_routine" || raw.documentType == "exam_schedule" || raw.documentType == "seat_plan" || entry.kind == "exam"
@@ -421,7 +524,7 @@ object RoutineValidator {
                 blockingReasons.add("Missing day of week")
                 isHardUnclear = true
             }
-            if (isExamLike && entry.date.isNullOrBlank() && normalizedDay == null) {
+            if (isExamLike && entry.date.isNullOrBlank()) {
                 reasons.add("Exam date missing")
                 blockingReasons.add("Missing exam date")
                 isHardUnclear = true
@@ -457,6 +560,15 @@ object RoutineValidator {
             val isCombinedGroup = (resolvedGroupTag != null && Regex("""[/,&+]""").containsMatchIn(resolvedGroupTag)) ||
                 (!entry.groupLabel.isNullOrBlank() && Regex("""[/,&+]""").containsMatchIn(entry.groupLabel))
             val verdictNeedsConfirm = entry.verdict == "uncertain" || entry.verdict == "not_in_image"
+            val reviewTier = when {
+                blockingReasons.isNotEmpty() || isHardUnclear || timeMissing -> "red"
+                reasons.isNotEmpty() || entry.needsReview || resolvedAlt || verdictNeedsConfirm ||
+                    entry.confidence < 0.85 -> "amber"
+                else -> "info"
+            }
+            if (reviewTier != "info" && entry.box2d.size != 4) {
+                reasons.add("Source location missing — inspect the full image")
+            }
 
             initial.add(
                 ValidatedEntry(
@@ -475,11 +587,12 @@ object RoutineValidator {
                     timeMissing = timeMissing,
                     isBlocking = blockingReasons.isNotEmpty(),
                     blockingReasons = blockingReasons,
+                    reviewTier = reviewTier,
                     isBiweekly = resolvedBiweekly,
                     hasAlternative = resolvedAlt,
                     needsConfirmation = verdictNeedsConfirm,
                     fieldDisagreements = emptyList(),
-                    needsReview = reasons.isNotEmpty() || entry.needsReview || resolvedAlt || blockingReasons.isNotEmpty() || verdictNeedsConfirm,
+                    needsReview = reviewTier == "amber" || reviewTier == "red",
                     reviewReason = reasons.distinct().joinToString("; ").ifBlank { null }
                 )
             )
@@ -504,24 +617,14 @@ object RoutineValidator {
                 initial[idx] = item.copy(
                     dto = item.dto.copy(hasAlternative = true, isAmbiguous = true, alternatives = others),
                     hasAlternative = true,
-                    needsReview = true
+                    needsReview = true,
+                    reviewTier = if (item.reviewTier == "red") "red" else "amber"
                 )
             }
         }
 
-        // Overlap, duplicate same day, room format outlier
-        val roomsWithDigits = initial.count { !it.dto.room.isNullOrBlank() && Regex("""\d""").containsMatchIn(it.dto.room!!) }
-        val totalRooms = initial.count { !it.dto.room.isNullOrBlank() }
-        val dominantNumericRooms = roomsWithDigits >= 3 && roomsWithDigits >= totalRooms * 0.6
-
+        // Overlap and duplicate same-day checks
         for (i in initial.indices) {
-            val aRoom = initial[i].dto.room
-            if (dominantNumericRooms && !aRoom.isNullOrBlank() && (!Regex("""\d""").containsMatchIn(aRoom) || aRoom.length > 22)) {
-                initial[i] = initial[i].copy(
-                    needsReview = true,
-                    reviewReason = listOfNotNull(initial[i].reviewReason, "Room format unusual ($aRoom) — verify").joinToString("; ")
-                )
-            }
             for (j in i + 1 until initial.size) {
                 val a = initial[i]
                 val b = initial[j]
@@ -541,10 +644,12 @@ object RoutineValidator {
 
                     initial[i] = a.copy(
                         needsReview = true,
+                        reviewTier = if (a.reviewTier == "red") "red" else "amber",
                         reviewReason = listOfNotNull(a.reviewReason, "Overlaps with ${b.dto.subjectName ?: "another class"}").joinToString("; ")
                     )
                     initial[j] = b.copy(
                         needsReview = true,
+                        reviewTier = if (b.reviewTier == "red") "red" else "amber",
                         reviewReason = listOfNotNull(b.reviewReason, "Overlaps with ${a.dto.subjectName ?: "another class"}").joinToString("; ")
                     )
                 } else {
@@ -553,8 +658,8 @@ object RoutineValidator {
                     val bKey = (b.dto.subjectCode ?: b.dto.subjectName ?: "").trim().lowercase(Locale.US)
                     if (sameGroup && aKey.isNotEmpty() && aKey == bKey && a.dto.kind == b.dto.kind) {
                         val dupMsg = "Appears twice on same day at different times"
-                        initial[i] = a.copy(needsReview = true, reviewReason = listOfNotNull(a.reviewReason, dupMsg).distinct().joinToString("; "))
-                        initial[j] = b.copy(needsReview = true, reviewReason = listOfNotNull(b.reviewReason, dupMsg).distinct().joinToString("; "))
+                        initial[i] = a.copy(needsReview = true, reviewTier = if (a.reviewTier == "red") "red" else "amber", reviewReason = listOfNotNull(a.reviewReason, dupMsg).distinct().joinToString("; "))
+                        initial[j] = b.copy(needsReview = true, reviewTier = if (b.reviewTier == "red") "red" else "amber", reviewReason = listOfNotNull(b.reviewReason, dupMsg).distinct().joinToString("; "))
                     }
                 }
             }
@@ -584,7 +689,7 @@ object RoutineValidator {
         val blockingCount = initial.count { it.isBlocking }
         val unclearRatio = if (initial.isNotEmpty()) hardUnclearCount.toDouble() / initial.size.toDouble() else 1.0
         val isUnclear = initial.isEmpty() || unclearRatio > 0.6
-        val isExamOrSeatPlan = raw.documentType in listOf("exam_routine", "exam_schedule", "seat_plan", "mixed")
+        val isExamOrSeatPlan = raw.documentType in listOf("exam_routine", "exam_schedule", "seat_plan")
         val hasLowConfidence = initial.any { it.dto.confidence < 0.85 }
 
         return ValidationReport(
@@ -592,7 +697,7 @@ object RoutineValidator {
             flaggedCount = flaggedCount,
             blockingCount = blockingCount,
             isPhotoUnclear = isUnclear,
-            hasIssuesRequiringVerification = initial.isEmpty() || flaggedCount > 0 || warnings.isNotEmpty() || isExamOrSeatPlan || initial.size >= 15 || hasLowConfidence,
+            hasIssuesRequiringVerification = flaggedCount > 0 || isExamOrSeatPlan || initial.size >= 15 || hasLowConfidence,
             workingDaysDetected = workingDaysDetected,
             warnings = warnings.distinct(),
             availableSections = sections
@@ -612,15 +717,16 @@ object RoutineValidator {
             var matchIdx = if (src1.isNotEmpty()) {
                 call2.withIndex().firstOrNull { (j, e2) ->
                     !used2.contains(j) && e2.dto.sourceText?.trim()?.lowercase(Locale.US) == src1 &&
-                        (e2.resolvedDayCode == e1.resolvedDayCode || e2.dto.date == e1.dto.date)
+                        (normalizedValuesEqual("dayOfWeek", e2.resolvedDayCode, e1.resolvedDayCode) ||
+                            normalizedValuesEqual("date", e2.dto.date, e1.dto.date))
                 }?.index ?: -1
             } else -1
 
             if (matchIdx < 0) {
-                val key1 = "${e1.resolvedDayCode ?: e1.dto.date ?: ""}|${(e1.dto.subjectCode ?: e1.dto.subjectName ?: "").trim().lowercase(Locale.US)}|${(e1.dto.section ?: "").lowercase(Locale.US)}"
+                val key1 = "${e1.resolvedDayCode ?: normalizeDateForComparison(e1.dto.date)}|${normalizeCourseCodeForComparison(e1.dto.subjectCode ?: e1.dto.subjectName)}|${normalizeGroupForComparison(e1.dto.section)}"
                 matchIdx = call2.withIndex().firstOrNull { (j, e2) ->
                     !used2.contains(j) &&
-                        "${e2.resolvedDayCode ?: e2.dto.date ?: ""}|${(e2.dto.subjectCode ?: e2.dto.subjectName ?: "").trim().lowercase(Locale.US)}|${(e2.dto.section ?: "").lowercase(Locale.US)}" == key1
+                        "${e2.resolvedDayCode ?: normalizeDateForComparison(e2.dto.date)}|${normalizeCourseCodeForComparison(e2.dto.subjectCode ?: e2.dto.subjectName)}|${normalizeGroupForComparison(e2.dto.section)}" == key1
                 }?.index ?: -1
             }
 
@@ -629,20 +735,28 @@ object RoutineValidator {
             }
 
             if (matchIdx < 0) {
-                e1.copy(needsConfirmation = true, needsReview = true)
+                e1.copy(
+                    needsConfirmation = true,
+                    needsReview = true,
+                    reviewTier = if (e1.reviewTier == "red") "red" else "amber"
+                )
             } else {
                 used2.add(matchIdx)
                 val e2 = call2[matchIdx]
                 val diffs = mutableListOf<FieldDisagreement>()
-                if (e1.resolvedDayCode != e2.resolvedDayCode) diffs.add(FieldDisagreement("dayOfWeek", e1.resolvedDayCode, e2.resolvedDayCode))
-                if ((e1.dto.date ?: "") != (e2.dto.date ?: "")) diffs.add(FieldDisagreement("date", e1.dto.date, e2.dto.date))
-                if (e1.startMinutes != e2.startMinutes) diffs.add(FieldDisagreement("startTime", e1.startMinutes.toString(), e2.startMinutes.toString()))
-                if (e1.endMinutes != e2.endMinutes) diffs.add(FieldDisagreement("endTime", e1.endMinutes.toString(), e2.endMinutes.toString()))
-                if ((e1.dto.room ?: "").lowercase(Locale.US) != (e2.dto.room ?: "").lowercase(Locale.US)) diffs.add(FieldDisagreement("room", e1.dto.room, e2.dto.room))
-                if ((e1.dto.subjectCode ?: "").uppercase(Locale.US) != (e2.dto.subjectCode ?: "").uppercase(Locale.US)) diffs.add(FieldDisagreement("subjectCode", e1.dto.subjectCode, e2.dto.subjectCode))
-                if ((e1.dto.section ?: "").uppercase(Locale.US) != (e2.dto.section ?: "").uppercase(Locale.US)) diffs.add(FieldDisagreement("section", e1.dto.section, e2.dto.section))
-                if ((e1.dto.groupTag ?: "").uppercase(Locale.US) != (e2.dto.groupTag ?: "").uppercase(Locale.US)) diffs.add(FieldDisagreement("groupTag", e1.dto.groupTag, e2.dto.groupTag))
-                if ((e1.dto.rollRange ?: "").trim() != (e2.dto.rollRange ?: "").trim()) diffs.add(FieldDisagreement("rollRange", e1.dto.rollRange, e2.dto.rollRange))
+                if (!normalizedValuesEqual("dayOfWeek", e1.resolvedDayCode, e2.resolvedDayCode)) diffs.add(FieldDisagreement("dayOfWeek", e1.resolvedDayCode, e2.resolvedDayCode))
+                if (!normalizedValuesEqual("date", e1.dto.date, e2.dto.date)) diffs.add(FieldDisagreement("date", e1.dto.date, e2.dto.date))
+                val start1 = if (e1.timeMissing) null else "%02d:%02d".format(Locale.US, e1.startMinutes / 60 % 24, e1.startMinutes % 60)
+                val start2 = if (e2.timeMissing) null else "%02d:%02d".format(Locale.US, e2.startMinutes / 60 % 24, e2.startMinutes % 60)
+                if (!normalizedValuesEqual("startTime", start1, start2)) diffs.add(FieldDisagreement("startTime", start1, start2))
+                val end1 = if (e1.timeMissing) null else "%02d:%02d".format(Locale.US, e1.endMinutes / 60 % 24, e1.endMinutes % 60)
+                val end2 = if (e2.timeMissing) null else "%02d:%02d".format(Locale.US, e2.endMinutes / 60 % 24, e2.endMinutes % 60)
+                if (!normalizedValuesEqual("endTime", end1, end2)) diffs.add(FieldDisagreement("endTime", end1, end2))
+                if (!normalizedValuesEqual("room", e1.dto.room, e2.dto.room)) diffs.add(FieldDisagreement("room", e1.dto.room, e2.dto.room))
+                if (!normalizedValuesEqual("subjectCode", e1.dto.subjectCode, e2.dto.subjectCode)) diffs.add(FieldDisagreement("subjectCode", e1.dto.subjectCode, e2.dto.subjectCode))
+                if (!normalizedValuesEqual("section", e1.dto.section, e2.dto.section)) diffs.add(FieldDisagreement("section", e1.dto.section, e2.dto.section))
+                if (!normalizedValuesEqual("groupTag", e1.dto.groupTag, e2.dto.groupTag)) diffs.add(FieldDisagreement("groupTag", e1.dto.groupTag, e2.dto.groupTag))
+                if (!normalizedValuesEqual("rollRange", e1.dto.rollRange, e2.dto.rollRange)) diffs.add(FieldDisagreement("rollRange", e1.dto.rollRange, e2.dto.rollRange))
 
                 val verdictUncertain = e2.dto.verdict == "uncertain" || e2.dto.verdict == "not_in_image"
                 if (diffs.isEmpty() && !verdictUncertain) {
@@ -652,6 +766,7 @@ object RoutineValidator {
                         dto = e1.dto.copy(verdict = e2.dto.verdict ?: e1.dto.verdict),
                         needsConfirmation = true,
                         needsReview = true,
+                        reviewTier = if (e1.reviewTier == "red") "red" else "amber",
                         fieldDisagreements = diffs
                     )
                 }
@@ -660,7 +775,11 @@ object RoutineValidator {
 
         call2.forEachIndexed { j, e2 ->
             if (!used2.contains(j)) {
-                merged.add(e2.copy(needsConfirmation = true, needsReview = true))
+                merged.add(e2.copy(
+                    needsConfirmation = true,
+                    needsReview = true,
+                    reviewTier = if (e2.reviewTier == "red") "red" else "amber"
+                ))
             }
         }
 
@@ -705,7 +824,11 @@ object RoutineValidator {
                         (mv.dto.subjectCode ?: mv.dto.subjectName ?: "").lowercase(Locale.US)
                 }
                 if (!exists) {
-                    merged.add(mv.copy(needsConfirmation = true, needsReview = true))
+                    merged.add(mv.copy(
+                        needsConfirmation = true,
+                        needsReview = true,
+                        reviewTier = if (mv.reviewTier == "red") "red" else "amber"
+                    ))
                 }
             }
         }

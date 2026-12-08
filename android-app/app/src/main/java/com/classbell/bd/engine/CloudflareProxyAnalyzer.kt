@@ -40,6 +40,7 @@ private data class ProxyAnalyzeRequest(
 @Serializable
 private data class ProxySuccessWrapper(
     val modelUsed: String? = null,
+    val partialReview: Boolean = false,
     val result: ExtractedRoutineDto
 )
 
@@ -165,7 +166,7 @@ class CloudflareProxyAnalyzer(
             var report = RoutineValidator.validate(currentDto, defaultDurationMinutes)
 
             // Call 2 (maximum 2 model calls per upload): Verification pass on warning/exam/seat_plan/15+/low-confidence/multi-page
-            if ((report.hasIssuesRequiringVerification || limitedUris.size > 1) && currentDto.entries.isNotEmpty()) {
+            if (report.hasIssuesRequiringVerification || limitedUris.size > 1) {
                 val verified = callProxyWithBackoff(
                     context = context,
                     installId = installId,
@@ -239,7 +240,13 @@ class CloudflareProxyAnalyzer(
             response.use { res ->
                 if (res.isSuccessful) {
                     val raw = res.body?.string() ?: return null
-                    return runCatching { json.decodeFromString<ProxySuccessWrapper>(raw).result }.getOrNull()
+                    return runCatching {
+                        val decoded = json.decodeFromString<ProxySuccessWrapper>(raw)
+                        if (!decoded.partialReview) decoded.result
+                        else decoded.result.copy(
+                            warnings = (decoded.result.warnings + "Partial extraction recovered by splitting the routine. Please review every entry and check for missed rows.").distinct()
+                        )
+                    }.getOrNull()
                 }
                 if (res.code == 429 || res.code in 502..504) {
                     val retryAfter = res.header("Retry-After")?.toLongOrNull()

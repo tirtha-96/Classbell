@@ -1,6 +1,10 @@
 // AUTO-GENERATED from shared/routine-config.ts by scripts/sync-shared-config.mjs. Do NOT edit manually.
 
 export const MODEL_CONFIG = {
+  "roles": {
+    "call1": "gemini-4-hydrogen",
+    "call2": "gemini-3.1-flash-lite"
+  },
   "fallbackOrder": [
     "gemini-4-hydrogen",
     "gemini-3.1-flash-lite"

@@ -559,7 +559,7 @@ async function startServer() {
           ai,
           extractionInstruction,
           [...orderedImageParts, { text: hintInstruction }],
-          undefined,
+          MODEL_CONFIG.roles.call1,
           "call1",
           telemetryCalls
         );
@@ -650,8 +650,7 @@ async function startServer() {
       const reasonsForCall2: string[] = [];
       if (validationReport.entries.length > 0) {
         if (validationReport.flaggedCount > 0) reasonsForCall2.push(`flagged(${validationReport.flaggedCount})`);
-        if (validationReport.warnings.length > 0) reasonsForCall2.push(`warnings(${validationReport.warnings.length})`);
-        if (["exam_routine", "exam_schedule", "seat_plan", "mixed"].includes(extracted.documentType)) {
+        if (["exam_routine", "exam_schedule", "seat_plan"].includes(extracted.documentType)) {
           reasonsForCall2.push(`docType(${extracted.documentType})`);
         }
         if (validationReport.entries.length >= 15) reasonsForCall2.push(`dense(${validationReport.entries.length})`);
@@ -662,8 +661,11 @@ async function startServer() {
       }
 
       const shouldRunVerification =
-        extracted.entries?.length > 0 &&
-        (validationReport.hasIssuesRequiringVerification || images.length > 1);
+        validationReport.flaggedCount > 0 ||
+        ["exam_routine", "exam_schedule", "seat_plan"].includes(extracted.documentType) ||
+        validationReport.entries.length >= 15 ||
+        validationReport.entries.some((e) => (e.confidence ?? 1) < 0.85) ||
+        images.length > 1;
 
       let call2Ran = false;
       const call2Reason = shouldRunVerification
@@ -682,7 +684,7 @@ async function startServer() {
                 text: `Today is ${safeToday}. Call-1 extracted JSON to verify independently:\n${JSON.stringify(extracted)}`,
               },
             ],
-            modelUsed,
+            MODEL_CONFIG.roles.call2,
             "call2",
             telemetryCalls
           );

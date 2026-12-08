@@ -8,6 +8,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.int
+import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -47,6 +48,65 @@ class RoutineValidatorTest {
             val expected = obj["expectedDays"]!!.jsonArray.map { it.jsonPrimitive.content }
             assertEquals("Failed on day vector: $input", expected, RoutineValidator.expandDayCodes(input))
         }
+    }
+
+    @Test
+    fun `runs all shared normalized diff vectors`() {
+        val vectors = loadSharedVectors()["normalizationVectors"]!!.jsonArray
+        for (element in vectors) {
+            val vector = element.jsonObject
+            val field = vector["field"]!!.jsonPrimitive.content
+            val left = vector["left"]!!.jsonPrimitive.content
+            val right = vector["right"]!!.jsonPrimitive.content
+            val expected = vector["equal"]!!.jsonPrimitive.boolean
+            assertEquals(
+                "Failed normalized diff vector: $field $left vs $right",
+                expected,
+                RoutineValidator.normalizedValuesEqual(field, left, right)
+            )
+        }
+    }
+
+    @Test
+    fun `keeps harmless labels informational and separates amber from blocking red`() {
+        val report = RoutineValidator.validate(
+            ExtractedRoutineDto(
+                documentType = "weekly_class_routine",
+                entries = listOf(
+                    ExtractedEntryDto(
+                        dayOfWeek = "SUN",
+                        startTime = "09:00",
+                        endTime = "10:00",
+                        subjectName = "Physics",
+                        room = "Physics Lab",
+                        sourceText = "Physics Lab",
+                        confidence = 0.95
+                    ),
+                    ExtractedEntryDto(
+                        dayOfWeek = "MON",
+                        startTime = "10:00",
+                        endTime = "11:00",
+                        subjectName = "Chemistry",
+                        room = "Gallery 1",
+                        sourceText = "Gallery 1",
+                        confidence = 0.84
+                    ),
+                    ExtractedEntryDto(
+                        startTime = "11:00",
+                        endTime = "12:00",
+                        subjectName = "Biology",
+                        confidence = 0.95
+                    )
+                )
+            )
+        )
+
+        assertEquals(listOf("info", "amber", "red"), report.entries.map { it.reviewTier })
+        assertEquals(2, report.flaggedCount)
+        assertEquals(1, report.blockingCount)
+        assertFalse(report.entries[0].needsReview)
+        assertFalse(report.entries[1].isBlocking)
+        assertTrue(report.entries[2].isBlocking)
     }
 
     @Test
@@ -96,7 +156,62 @@ class RoutineValidatorTest {
         )
         val diffed = RoutineValidator.diffExtractionCalls(c1.entries, c2.entries)
         assertTrue(diffed[0].needsConfirmation)
+        assertEquals("amber", diffed[0].reviewTier)
         assertFalse(diffed[0].fieldDisagreements.isEmpty())
+    }
+
+    @Test
+    fun `does not flag equivalent normalized values across extraction passes`() {
+        val first = RoutineValidator.validate(
+            ExtractedRoutineDto(
+                documentType = "seat_plan",
+                entries = listOf(
+                    ExtractedEntryDto(
+                        kind = "exam",
+                        dayOfWeek = "TUE",
+                        date = "2026-12-15",
+                        startTime = "16:00",
+                        endTime = "17:00",
+                        subjectCode = "CSE 3202",
+                        subjectName = "Database Systems",
+                        room = "R-501",
+                        section = "A",
+                        groupTag = "A1/B1",
+                        rollRange = "200101-200160",
+                        sourceText = "CSE 3202 Tue 16:00",
+                        confidence = 0.95
+                    )
+                )
+            )
+        )
+        val second = RoutineValidator.validate(
+            ExtractedRoutineDto(
+                documentType = "seat_plan",
+                entries = listOf(
+                    ExtractedEntryDto(
+                        kind = "exam",
+                        dayOfWeek = "মঙ্গলবার",
+                        date = "১৫ ডিসেম্বর ২০২৬",
+                        startTime = "04:00 PM",
+                        endTime = "5:00 PM",
+                        subjectCode = "CSE3202",
+                        subjectName = "Database Systems",
+                        room = "r ৫০১",
+                        section = "a",
+                        groupTag = "a1 / b1",
+                        rollRange = "২০০১০১ – ২০০১৬০",
+                        sourceText = "CSE 3202 Tue 16:00",
+                        confidence = 0.95
+                    )
+                )
+            )
+        )
+
+        val result = RoutineValidator.diffExtractionCalls(first.entries, second.entries)
+        assertEquals(1, result.size)
+        assertFalse(result[0].needsConfirmation)
+        assertEquals("info", result[0].reviewTier)
+        assertTrue(result[0].fieldDisagreements.isEmpty())
     }
 
     @Test
@@ -139,4 +254,3 @@ class RoutineValidatorTest {
         assertTrue(diffed.any { it.dto.subjectName == "Quiz 1" && it.needsConfirmation })
     }
 }
-

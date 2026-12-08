@@ -1,0 +1,62 @@
+{
+  "id": "polytechnic_merged_practical--gaussian_blur",
+  "synthetic": true,
+  "documentType": "weekly_class_routine",
+  "expectedEntries": [
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "09:00",
+      "endTime": "10:00",
+      "subjectCode": "66611",
+      "subjectName": "Mathematics"
+    },
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "10:00",
+      "endTime": "11:00",
+      "subjectCode": "66612",
+      "subjectName": "Physics"
+    },
+    {
+      "dayOfWeek": "SUN",
+      "startTime": "11:00",
+      "endTime": "13:00",
+      "subjectCode": "66651",
+      "subjectName": "Practical",
+      "kind": "lab"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "09:00",
+      "endTime": "10:00",
+      "subjectCode": "66621",
+      "subjectName": "English"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "10:00",
+      "endTime": "11:00",
+      "subjectCode": "66631",
+      "subjectName": "Chemistry"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "11:00",
+      "endTime": "12:00",
+      "subjectCode": "66641",
+      "subjectName": "Workshop"
+    },
+    {
+      "dayOfWeek": "MON",
+      "startTime": "12:00",
+      "endTime": "13:00",
+      "subjectCode": "66642",
+      "subjectName": "Drawing"
+    }
+  ],
+  "pages": [
+    "polytechnic_merged_practical--gaussian_blur.png"
+  ],
+  "derivedFrom": "polytechnic_merged_practical",
+  "degradation": "gaussian_blur"
+}
