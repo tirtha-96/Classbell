@@ -1,5 +1,6 @@
 import express from "express";
 import fs from "fs";
+import http from "http";
 import path from "path";
 import crypto from "crypto";
 import dotenv from "dotenv";
@@ -831,9 +832,15 @@ async function startServer() {
     }
   });
 
+  const httpServer = http.createServer(app);
+
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ws: { server: httpServer },
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -845,7 +852,7 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  httpServer.listen(PORT, "0.0.0.0", () => {
     console.log(`ClassBell server running on http://localhost:${PORT}`);
   });
 }

@@ -18,7 +18,7 @@ ClassBell converts photos of Bangladeshi school, college, madrasa, polytechnic, 
 1. Copy `local.properties.example` to `local.properties`.
 2. Deploy `../cloudflare-worker` and fill in:
    ```properties
-   PROXY_BASE_URL=https://classbell-proxy.sid211136.workers.dev
+   PROXY_BASE_URL=https://classbell-proxy.<your-subdomain>.workers.dev
    APP_SECRET=your-shared-app-secret
    ```
 3. Add `HindSiliguri-Regular.ttf`, `HindSiliguri-Medium.ttf`, and `HindSiliguri-Bold.ttf` into `app/src/main/res/font/` (downloadable from Google Fonts) and open `android-app/` in Android Studio Ladybug+.

@@ -6,6 +6,7 @@ import {
   FullScreenClassAlert,
   HeadsUpNotificationCard,
 } from "./components/NotificationAndAlertOverlay";
+import { OfflineIndicator, PWAInstallButton } from "./components/PWAInstallButton";
 import type {
   ClassEntry,
   DayCode,
@@ -15,6 +16,12 @@ import type {
   RoutineType,
   UserSettings,
 } from "./types/classbell";
+import {
+  applyVerificationCorrections,
+  diffExtractionCalls,
+  type RawExtractedRoutine,
+  validateExtractedRoutine,
+} from "../shared/routineValidator";
 import { STRINGS } from "./utils/i18n";
 import {
   decodeCrRoutineInput,
@@ -264,48 +271,158 @@ export default function App() {
 
     try {
       const today = new Date().toISOString().slice(0, 10);
-      const res = await fetch("/api/analyze-routine", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Device-Id": getOrCreateDeviceId(),
-        },
-        signal: controller.signal,
-        body: JSON.stringify({
-          images: preparedImages,
-          routineTypeHint: typeHint,
-          today,
-          defaultDurationMinutes: 50,
-        }),
-      });
+      const workerBase = (import.meta.env.VITE_WORKER_BASE_URL || "").trim().replace(/\/$/, "");
+      const deviceId = getOrCreateDeviceId();
 
-      window.clearTimeout(timeoutId);
-      window.clearTimeout(stepTimer1);
-      window.clearTimeout(stepTimer2);
-      window.clearTimeout(stepTimer3);
-
-      const rawBody = await res.text();
+      let res: Response;
       let data: Record<string, unknown> = {};
-      try {
-        data = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
-      } catch {
-        data = {};
-      }
 
-      if (!res.ok || data.fallbackRecommended) {
-        const msg = typeof data.message === "string" ? data.message : "";
-        setAnalysisError(
-          msg ||
-            (res.status === 413
-              ? settings.language === "bn"
-                ? "ছবির সাইজ অনেক বড়। অনুগ্রহ করে ছোট ছবি বা স্ক্রিনশট দিন।"
-                : "Image file is too large. Please try a screenshot or smaller photo."
-              : settings.language === "bn"
-              ? "সার্ভার এই মুহূর্তে ব্যস্ত আছে। আবার চেষ্টা করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
-              : "Routine reader is temporarily busy. Please try again or enter classes manually.")
-        );
-        setScreen("add");
-        return;
+      if (workerBase) {
+        // Static SPA mode (e.g. Cloudflare Pages) -> call Cloudflare Worker proxy directly
+        res = await fetch(`${workerBase}/v1/analyze-routine`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Install-Id": deviceId,
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            images: preparedImages,
+            routineTypeHint: typeHint,
+            today,
+          }),
+        });
+
+        const rawText1 = await res.text();
+        let workerJson1: Record<string, unknown> = {};
+        try {
+          workerJson1 = rawText1 ? (JSON.parse(rawText1) as Record<string, unknown>) : {};
+        } catch {
+          workerJson1 = {};
+        }
+
+        if (!res.ok || workerJson1.fallbackRecommended || !workerJson1.result) {
+          window.clearTimeout(timeoutId);
+          window.clearTimeout(stepTimer1);
+          window.clearTimeout(stepTimer2);
+          window.clearTimeout(stepTimer3);
+          const msg = typeof workerJson1.message === "string" ? workerJson1.message : "";
+          setAnalysisError(
+            msg ||
+              (res.status === 413
+                ? settings.language === "bn"
+                  ? "ছবির সাইজ অনেক বড়। অনুগ্রহ করে ছোট ছবি বা স্ক্রিনশট দিন।"
+                  : "Image file is too large. Please try a screenshot or smaller photo."
+                : settings.language === "bn"
+                ? "সার্ভার এই মুহূর্তে ব্যস্ত আছে। আবার চেষ্টা করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
+                : "Routine reader is temporarily busy. Please try again or enter classes manually.")
+          );
+          setScreen("add");
+          return;
+        }
+
+        let rawExtracted = workerJson1.result as RawExtractedRoutine;
+        let validationReport = validateExtractedRoutine(rawExtracted, 50);
+        let modelUsed = typeof workerJson1.modelUsed === "string" ? workerJson1.modelUsed : undefined;
+
+        const shouldVerify =
+          validationReport.flaggedCount > 0 ||
+          ["exam_routine", "exam_schedule", "seat_plan"].includes(rawExtracted.documentType) ||
+          validationReport.entries.length >= 15 ||
+          validationReport.entries.some((e) => (e.confidence ?? 1) < 0.85) ||
+          preparedImages.length > 1;
+
+        if (shouldVerify) {
+          try {
+            const verifyRes = await fetch(`${workerBase}/v1/verify-routine`, {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "X-Install-Id": deviceId,
+              },
+              signal: controller.signal,
+              body: JSON.stringify({
+                images: preparedImages,
+                routineTypeHint: typeHint,
+                today,
+                previousJson: rawExtracted,
+              }),
+            });
+            if (verifyRes.ok) {
+              const verifyJson = (await verifyRes.json()) as { result?: RawExtractedRoutine; modelUsed?: string };
+              if (verifyJson.result) {
+                const call2Raw = applyVerificationCorrections(verifyJson.result);
+                const verifiedReport = validateExtractedRoutine(call2Raw, 50);
+                const diffedEntries = diffExtractionCalls(
+                  validationReport.entries,
+                  verifiedReport.entries,
+                  call2Raw.missedEntries ?? []
+                );
+                validationReport = {
+                  ...verifiedReport,
+                  entries: diffedEntries,
+                  flaggedCount: diffedEntries.filter((e) => e.needsReview).length,
+                  blockingCount: diffedEntries.filter((e) => e.isBlocking).length,
+                  isPhotoUnclear: diffedEntries.length === 0,
+                };
+                rawExtracted = { ...rawExtracted, ...call2Raw };
+                modelUsed = verifyJson.modelUsed || modelUsed;
+              }
+            }
+          } catch {
+            // Keep Call 1 validation report if verification request fails
+          }
+        }
+
+        window.clearTimeout(timeoutId);
+        window.clearTimeout(stepTimer1);
+        window.clearTimeout(stepTimer2);
+        window.clearTimeout(stepTimer3);
+        data = { extracted: rawExtracted, validationReport, modelUsed };
+      } else {
+        // Local full-stack Express preview server
+        res = await fetch("/api/analyze-routine", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Device-Id": deviceId,
+          },
+          signal: controller.signal,
+          body: JSON.stringify({
+            images: preparedImages,
+            routineTypeHint: typeHint,
+            today,
+            defaultDurationMinutes: 50,
+          }),
+        });
+
+        window.clearTimeout(timeoutId);
+        window.clearTimeout(stepTimer1);
+        window.clearTimeout(stepTimer2);
+        window.clearTimeout(stepTimer3);
+
+        const rawBody = await res.text();
+        try {
+          data = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+        } catch {
+          data = {};
+        }
+
+        if (!res.ok || data.fallbackRecommended) {
+          const msg = typeof data.message === "string" ? data.message : "";
+          setAnalysisError(
+            msg ||
+              (res.status === 413
+                ? settings.language === "bn"
+                  ? "ছবির সাইজ অনেক বড়। অনুগ্রহ করে ছোট ছবি বা স্ক্রিনশট দিন।"
+                  : "Image file is too large. Please try a screenshot or smaller photo."
+                : settings.language === "bn"
+                ? "সার্ভার এই মুহূর্তে ব্যস্ত আছে। আবার চেষ্টা করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
+                : "Routine reader is temporarily busy. Please try again or enter classes manually.")
+          );
+          setScreen("add");
+          return;
+        }
       }
 
       const extracted = data.extracted as {
@@ -688,7 +805,8 @@ export default function App() {
             </button>
           </nav>
 
-          <div className="shrink-0">
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton language={settings.language} />
             <button
               type="button"
               onClick={() => setScreen("add")}
@@ -700,6 +818,7 @@ export default function App() {
           </div>
         </div>
       </header>
+      <OfflineIndicator language={settings.language} />
 
       {/* Floating Heads-up Pop-Up Notification */}
       {popupEntry && (

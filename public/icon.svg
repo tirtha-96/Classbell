@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="cb-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1D4ED8" />
+      <stop offset="100%" stop-color="#1E3A8A" />
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" rx="112" fill="url(#cb-bg)" />
+  <!-- Calendar grid outline -->
+  <rect x="96" y="128" width="320" height="288" rx="36" fill="none" stroke="#FFFFFF" stroke-width="24" stroke-opacity="0.28" />
+  <line x1="96" y1="204" x2="416" y2="204" stroke="#FFFFFF" stroke-width="20" stroke-opacity="0.28" />
+  <!-- Bell body -->
+  <path d="M256 112c-57.4 0-104 46.6-104 104v70.4c0 17-7.8 33.1-21.1 43.6l-10.9 8.7c-6.8 5.4-3 16.3 5.7 16.3h260.6c8.7 0 12.5-10.9 5.7-16.3l-10.9-8.7c-13.3-10.5-21.1-26.6-21.1-43.6V216c0-57.4-46.6-104-104-104z" fill="#FFFFFF" />
+  <!-- Bell clapper -->
+  <path d="M222 372c5.4 17.4 19.6 28 34 28s28.6-10.6 34-28h-68z" fill="#FBBF24" />
+  <!-- Top chime ring -->
+  <circle cx="256" cy="96" r="18" fill="#FBBF24" />
+</svg>

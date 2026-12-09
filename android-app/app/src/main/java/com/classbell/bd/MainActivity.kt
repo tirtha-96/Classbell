@@ -92,6 +92,10 @@ import com.classbell.bd.data.samples.SampleRoutines
 import com.classbell.bd.data.share.BackupManager
 import com.classbell.bd.data.share.QrCodeBitmapGenerator
 import com.classbell.bd.data.share.RoutineShareCodec
+import com.classbell.bd.data.update.ReleaseManifest
+import com.classbell.bd.data.update.UpdateCheckResult
+import com.classbell.bd.data.update.UpdateChecker
+import com.classbell.bd.data.update.UpdateDownloadResult
 import com.classbell.bd.engine.AnalysisOutcome
 import com.classbell.bd.engine.ExtractedRoutineDto
 import com.classbell.bd.engine.OfflineRoutineQueueWorker
@@ -521,8 +525,13 @@ private fun ClassBellRootScreen(
     var todayEditRoom by remember { mutableStateOf("") }
     var shareModalRoutine by remember { mutableStateOf<RoutineEntity?>(null) }
     var showDeleteAllConfirm by remember { mutableStateOf(false) }
+    var updateCheckState by remember { mutableStateOf<UpdateCheckResult?>(null) }
+    var updateDownloadState by remember { mutableStateOf<UpdateDownloadResult?>(null) }
+    var isCheckingUpdate by remember { mutableStateOf(false) }
+    var isDownloadingUpdate by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
+    val uiScope = rememberCoroutineScope()
     val reliability = remember(tab) { OemReliabilityHelper.getStatus(context) }
     val bn = settings.showBanglaDigits
 
@@ -702,6 +711,77 @@ private fun ClassBellRootScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showDeleteAllConfirm = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    updateCheckState?.let { result ->
+        AlertDialog(
+            onDismissRequest = { if (!isDownloadingUpdate) updateCheckState = null },
+            title = {
+                Text(
+                    when (result) {
+                        is UpdateCheckResult.UpdateAvailable -> if (bn) "নতুন ভার্সন পাওয়া গেছে" else "Update available (${result.manifest.versionName})"
+                        is UpdateCheckResult.UpToDate -> if (bn) "সর্বশেষ ভার্সন চলছে" else "You are up to date"
+                        is UpdateCheckResult.Error -> if (bn) "আপডেট পরীক্ষা ব্যর্থ" else "Update check notice"
+                    }
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    when (result) {
+                        is UpdateCheckResult.UpdateAvailable -> {
+                            Text(result.manifest.changelog.ifBlank { "A newer ClassBell release is ready." })
+                            Text("SHA-256: ${result.manifest.sha256.take(16)}…", style = MaterialTheme.typography.bodySmall)
+                            if (isDownloadingUpdate) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    CircularProgressIndicator(modifier = Modifier.size(20.dp))
+                                    Text(if (bn) "ডাউনলোড ও যাচাই হচ্ছে…" else "Downloading & verifying SHA-256…")
+                                }
+                            }
+                            when (val dl = updateDownloadState) {
+                                is UpdateDownloadResult.VerificationFailed ->
+                                    Text("Checksum mismatch! Refusing install (expected ${dl.expected.take(12)}, got ${dl.actual.take(12)}).", color = MaterialTheme.colorScheme.error)
+                                is UpdateDownloadResult.Error ->
+                                    Text(dl.message, color = MaterialTheme.colorScheme.error)
+                                is UpdateDownloadResult.ReadyToInstall ->
+                                    Text("SHA-256 verified (${dl.verifiedSha256.take(12)}…).", color = EmeraldVerified)
+                                null -> Unit
+                            }
+                        }
+                        is UpdateCheckResult.UpToDate ->
+                            Text("ClassBell ${result.currentVersionName} (${result.currentVersionCode}) is already the latest version.")
+                        is UpdateCheckResult.Error ->
+                            Text(result.message)
+                    }
+                }
+            },
+            confirmButton = {
+                if (result is UpdateCheckResult.UpdateAvailable) {
+                    Button(
+                        enabled = !isDownloadingUpdate,
+                        onClick = {
+                            isDownloadingUpdate = true
+                            updateDownloadState = null
+                            uiScope.launch {
+                                val dl = UpdateChecker.downloadAndVerifyApk(context, result.manifest)
+                                updateDownloadState = dl
+                                isDownloadingUpdate = false
+                                if (dl is UpdateDownloadResult.ReadyToInstall) {
+                                    updateCheckState = null
+                                    UpdateChecker.launchVerifiedApkOrBrowser(context, dl.apkFile, result.manifest.apkUrl)
+                                }
+                            }
+                        }
+                    ) { Text(if (bn) "ডাউনলোড ও ইনস্টল" else "Download & Install") }
+                } else {
+                    TextButton(onClick = { updateCheckState = null }) { Text("OK") }
+                }
+            },
+            dismissButton = {
+                if (result is UpdateCheckResult.UpdateAvailable && !isDownloadingUpdate) {
+                    TextButton(onClick = { updateCheckState = null }) { Text("Close") }
+                }
             }
         )
     }
@@ -1025,6 +1105,23 @@ private fun ClassBellRootScreen(
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text("Switch English / বাংলা")
+                                }
+                                OutlinedButton(
+                                    enabled = !isCheckingUpdate,
+                                    onClick = {
+                                        isCheckingUpdate = true
+                                        updateDownloadState = null
+                                        uiScope.launch {
+                                            updateCheckState = UpdateChecker.checkForUpdate()
+                                            isCheckingUpdate = false
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(
+                                        if (isCheckingUpdate) (if (bn) "আপডেট খুঁজছে…" else "Checking for updates…")
+                                        else (if (bn) "অ্যাপ আপডেট দেখুন (v${BuildConfig.VERSION_NAME})" else "Check for updates (v${BuildConfig.VERSION_NAME})")
+                                    )
                                 }
                                 HorizontalDivider()
                                 Text(

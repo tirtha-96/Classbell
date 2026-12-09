@@ -3,21 +3,55 @@ main = "src/worker.ts"
 compatibility_date = "2025-11-01"
 
 [vars]
-ALLOWED_ORIGIN = "*"
+ALLOWED_ORIGIN = "http://localhost:3000"
 DISABLE_AI = "false"
+GLOBAL_DAILY_CAP = "800"
 
-# Persistent KV store for SHA-256 result cache, 60s model cooldowns, and rate limits
-# Create via: npx wrangler kv namespace create CLASSBELL_CACHE
-# [[kv_namespaces]]
-# binding = "CLASSBELL_CACHE"
-# id = "YOUR_KV_NAMESPACE_ID"
+# Configure secrets per environment via Wrangler CLI (never commit secrets here):
+#   npx wrangler secret put GEMINI_API_KEY --env staging
+#   npx wrangler secret put APP_SECRET --env staging
+#   npx wrangler secret put ADMIN_TOKEN --env staging
+# Optional during 48h APK secret rotation overlap:
+#   npx wrangler secret put APP_SECRET_PREVIOUS --env production
 
-# Optional D1 binding alternative:
-# [[d1_databases]]
-# binding = "CLASSBELL_DB"
-# database_name = "classbell-cache"
-# database_id = "YOUR_D1_DATABASE_ID"
+[env.staging]
+name = "classbell-proxy-staging"
 
-# Configure secrets via Wrangler CLI (never commit secrets here):
-# npx wrangler secret put GEMINI_API_KEY
-# npx wrangler secret put APP_SECRET
+[env.staging.vars]
+ALLOWED_ORIGIN = "https://staging.classbell.pages.dev,http://localhost:3000"
+DISABLE_AI = "false"
+GLOBAL_DAILY_CAP = "400"
+
+# Replace <YOUR_STAGING_KV_ID> and <YOUR_STAGING_D1_ID> after running:
+#   npx wrangler kv namespace create CLASSBELL_CACHE --env staging
+#   npx wrangler d1 create classbell-stats-staging
+[[env.staging.kv_namespaces]]
+binding = "CLASSBELL_CACHE"
+id = "REPLACE_WITH_STAGING_KV_ID"
+
+[[env.staging.d1_databases]]
+binding = "CLASSBELL_DB"
+database_name = "classbell-stats-staging"
+database_id = "REPLACE_WITH_STAGING_D1_ID"
+migrations_dir = "migrations"
+
+[env.production]
+name = "classbell-proxy"
+
+[env.production.vars]
+ALLOWED_ORIGIN = "https://classbell.pages.dev"
+DISABLE_AI = "false"
+GLOBAL_DAILY_CAP = "1200"
+
+# Replace <YOUR_PROD_KV_ID> and <YOUR_PROD_D1_ID> after running:
+#   npx wrangler kv namespace create CLASSBELL_CACHE --env production
+#   npx wrangler d1 create classbell-stats-prod
+[[env.production.kv_namespaces]]
+binding = "CLASSBELL_CACHE"
+id = "REPLACE_WITH_PROD_KV_ID"
+
+[[env.production.d1_databases]]
+binding = "CLASSBELL_DB"
+database_name = "classbell-stats-prod"
+database_id = "REPLACE_WITH_PROD_D1_ID"
+migrations_dir = "migrations"

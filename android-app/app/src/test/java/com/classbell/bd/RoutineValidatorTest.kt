@@ -253,4 +253,21 @@ class RoutineValidatorTest {
         )
         assertTrue(diffed.any { it.dto.subjectName == "Quiz 1" && it.needsConfirmation })
     }
+
+    @Test
+    fun `verifies update manifest version comparison and SHA-256 integrity`() {
+        val manifest = com.classbell.bd.data.update.ReleaseManifest(
+            versionCode = 2,
+            versionName = "1.1.0",
+            changelog = "Bug fixes",
+            apkUrl = "https://github.com/example/ClassBell/releases/download/v1.1.0/ClassBell.apk",
+            sha256 = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        )
+        assertTrue(com.classbell.bd.data.update.UpdateChecker.isUpdateNewer(manifest, 1))
+        assertFalse(com.classbell.bd.data.update.UpdateChecker.isUpdateNewer(manifest, 2))
+        assertEquals(
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            com.classbell.bd.data.update.UpdateChecker.sha256Hex("abc".toByteArray())
+        )
+    }
 }

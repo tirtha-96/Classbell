@@ -97,16 +97,23 @@ export const ApkDownloadModal: React.FC<ApkDownloadModalProps> = ({
                 </ul>
               </div>
 
-              <a
-                href="/api/android-zip"
-                download="ClassBell-Android-Project.zip"
-                className="w-full h-12 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
-              >
-                <FileArchive className="w-4 h-4" />
-                {isBn
-                  ? "Android প্রজেক্ট ও APK বিল্ডার (.zip) ডাউনলোড"
-                  : "Download Android Project & APK Builder (.zip)"}
-              </a>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <a
+                  href="/download.html"
+                  className="w-full h-12 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
+                >
+                  <Download className="w-4 h-4" />
+                  {isBn ? "APK ডাউনলোড পেজ" : "APK Download Page"}
+                </a>
+                <a
+                  href="/api/android-zip"
+                  download="ClassBell-Android-Project.zip"
+                  className="w-full h-12 rounded-2xl border border-slate-200 dark:border-slate-700 hover:border-blue-500 text-slate-900 dark:text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
+                >
+                  <FileArchive className="w-4 h-4" />
+                  {isBn ? "সোর্স (.zip)" : "Source (.zip)"}
+                </a>
+              </div>
             </>
           )}
         </div>

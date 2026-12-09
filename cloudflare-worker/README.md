@@ -18,6 +18,6 @@ This lightweight Cloudflare Worker acts as a free-tier relay between the ClassBe
    ```bash
    npx wrangler deploy
    ```
-4. Verify your deployed URL (`https://classbell-proxy.sid211136.workers.dev`) and the matching `APP_SECRET` in `android-app/local.properties`.
+4. Verify your deployed URL (`https://classbell-proxy.<your-subdomain>.workers.dev`) and the matching `APP_SECRET` in `android-app/local.properties`.
 
 > For public Play Store scale, pair this Worker with Cloudflare Rate Limiting rules or migrate to Firebase AI Logic + Play Integrity App Check via `GeminiViaFirebaseAiLogic.kt`.

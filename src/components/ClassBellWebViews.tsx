@@ -382,6 +382,32 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
             </div>
           )}
 
+          {/* Honest Web-Browser Limitation Banner */}
+          <div className="p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <Smartphone className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0 mt-0.5" />
+              <div className="space-y-0.5">
+                <p className="text-xs font-bold text-slate-900 dark:text-white">
+                  {lang === "bn"
+                    ? "ওয়েব প্রিভিউয়ে রিমাইন্ডার কেবল ট্যাব খোলা থাকলেই কাজ করে"
+                    : "Web reminders only work while this browser tab stays open"}
+                </p>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {lang === "bn"
+                    ? "স্ক্রিন বন্ধ থাকা অবস্থায়, Doze মোডে এবং রিস্টার্টের পর নির্ভরযোগ্য অ্যালার্ম পেতে অ্যান্ড্রয়েড অ্যাপ ব্যবহার করুন।"
+                    : "For screen-off, Doze, and reboot-safe class alarms on your phone, install the free ClassBell Android app."}
+                </p>
+              </div>
+            </div>
+            <a
+              href="/download.html"
+              className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {lang === "bn" ? "অ্যান্ড্রয়েড APK" : "Get Android APK"}
+            </a>
+          </div>
+
           {routines.length === 0 ? (
             /* Clean Web App Empty State */
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-center rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 sm:p-10">

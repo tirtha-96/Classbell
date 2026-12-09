@@ -15,10 +15,37 @@ val localProps = Properties().apply {
     }
 }
 
-val proxyBaseUrl = localProps.getProperty("PROXY_BASE_URL")
-    ?: "https://classbell-proxy.sid211136.workers.dev"
-val appSecret = localProps.getProperty("APP_SECRET")
-    ?: ""
+val signingProps = Properties().apply {
+    val file = rootProject.file("signing.properties")
+    if (file.exists()) {
+        file.inputStream().use { load(it) }
+    }
+}
+
+fun propOrEnv(name: String, defaultValue: String = ""): String =
+    System.getenv(name)?.takeIf { it.isNotBlank() }
+        ?: localProps.getProperty(name)?.takeIf { it.isNotBlank() }
+        ?: signingProps.getProperty(name)?.takeIf { it.isNotBlank() }
+        ?: defaultValue
+
+val proxyBaseUrl = propOrEnv("PROXY_BASE_URL")
+val appSecret = propOrEnv("APP_SECRET")
+val latestReleaseJsonUrl = propOrEnv(
+    "LATEST_RELEASE_JSON_URL",
+    "https://github.com/<your-username>/<your-repo>/releases/latest/download/latest.json"
+)
+val appVersionCode = propOrEnv("VERSION_CODE", "1").toIntOrNull() ?: 1
+val appVersionName = propOrEnv("VERSION_NAME", "1.0.0")
+
+val releaseKeystorePath = propOrEnv("KEYSTORE_PATH")
+val releaseStorePassword = propOrEnv("KEYSTORE_STORE_PASSWORD")
+val releaseKeyAlias = propOrEnv("KEYSTORE_KEY_ALIAS")
+val releaseKeyPassword = propOrEnv("KEYSTORE_KEY_PASSWORD")
+val hasReleaseSigning = releaseKeystorePath.isNotBlank() &&
+    file(releaseKeystorePath).exists() &&
+    releaseStorePassword.isNotBlank() &&
+    releaseKeyAlias.isNotBlank() &&
+    releaseKeyPassword.isNotBlank()
 
 android {
     namespace = "com.classbell.bd"
@@ -28,23 +55,44 @@ android {
         applicationId = "com.classbell.bd"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = appVersionCode
+        versionName = appVersionName
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         buildConfigField("String", "PROXY_BASE_URL", "\"$proxyBaseUrl\"")
         buildConfigField("String", "APP_SECRET", "\"$appSecret\"")
+        buildConfigField("String", "LATEST_RELEASE_JSON_URL", "\"$latestReleaseJsonUrl\"")
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = file(releaseKeystorePath)
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
         }
     }
 

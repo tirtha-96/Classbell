@@ -14,18 +14,22 @@ const requestBody = {
   images: [{ mimeType: "image/png", base64: "c3ludGhldGlj" }],
 };
 
-function testEnv(cache = new MemoryCache()): Env {
+function testEnv(cache = new MemoryCache(), overrides: Partial<Env> = {}): Env {
   return {
     GEMINI_API_KEY: "test-key",
     APP_SECRET: "test-secret",
+    ADMIN_TOKEN: "admin-secret",
+    ALLOWED_ORIGIN: "https://classbell.pages.dev",
     CLASSBELL_CACHE: cache,
+    ...overrides,
   };
 }
 
 function makeRequest(
   body: unknown = requestBody,
   endpoint = "/v1/analyze-routine",
-  installId = "test-install"
+  installId = "test-install",
+  extraHeaders: Record<string, string> = {}
 ) {
   return new Request(`https://classbell.test${endpoint}`, {
     method: "POST",
@@ -33,6 +37,7 @@ function makeRequest(
       "Content-Type": "application/json",
       "X-App-Secret": "test-secret",
       "X-Install-Id": installId,
+      ...extraHeaders,
     },
     body: JSON.stringify(body),
   });
@@ -194,5 +199,114 @@ describe("Cloudflare Worker Gemini recovery and controls", () => {
     expect(response.status).toBe(503);
     expect(body.error).toBe("AI_DISABLED");
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("supports APP_SECRET_PREVIOUS during secret rotation overlap and rejects invalid secrets", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => modelSuccess()));
+    const env = testEnv(new MemoryCache(), {
+      APP_SECRET: "new-secret",
+      APP_SECRET_PREVIOUS: "old-secret",
+    });
+
+    const okOld = await worker.fetch(
+      makeRequest(requestBody, "/v1/analyze-routine", "i1", { "X-App-Secret": "old-secret" }),
+      env
+    );
+    expect(okOld.status).toBe(200);
+
+    const rejected = await worker.fetch(
+      makeRequest(requestBody, "/v1/analyze-routine", "i2", { "X-App-Secret": "wrong-secret" }),
+      env
+    );
+    expect(rejected.status).toBe(401);
+  });
+
+  it("locks CORS to ALLOWED_ORIGIN and allows browser SPA requests from that origin without APP_SECRET", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => modelSuccess()));
+    const env = testEnv(new MemoryCache(), { ALLOWED_ORIGIN: "https://classbell.pages.dev" });
+
+    const preflightAllowed = await worker.fetch(
+      new Request("https://classbell.test/v1/analyze-routine", {
+        method: "OPTIONS",
+        headers: { Origin: "https://classbell.pages.dev" },
+      }),
+      env
+    );
+    expect(preflightAllowed.status).toBe(204);
+    expect(preflightAllowed.headers.get("Access-Control-Allow-Origin")).toBe("https://classbell.pages.dev");
+
+    const preflightDisallowed = await worker.fetch(
+      new Request("https://classbell.test/v1/analyze-routine", {
+        method: "OPTIONS",
+        headers: { Origin: "https://evil.example" },
+      }),
+      env
+    );
+    expect(preflightDisallowed.status).toBe(403);
+
+    const spaReq = new Request("https://classbell.test/v1/analyze-routine", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: "https://classbell.pages.dev" },
+      body: JSON.stringify(requestBody),
+    });
+    const spaResp = await worker.fetch(spaReq, env);
+    expect(spaResp.status).toBe(200);
+    expect(spaResp.headers.get("Access-Control-Allow-Origin")).toBe("https://classbell.pages.dev");
+  });
+
+  it("enforces GLOBAL_DAILY_CAP with friendly try-tomorrow/own-key message", async () => {
+    const cache = new MemoryCache();
+    cache.values.set("quota:global:2026-12-08", "2");
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const response = await callWorker(testEnv(cache, { GLOBAL_DAILY_CAP: "2" }));
+    const body = await response.json() as { error: string; message: string };
+    expect(response.status).toBe(429);
+    expect(body.error).toBe("DAILY_GLOBAL_LIMIT_REACHED");
+    expect(body.message).toMatch(/try again tomorrow/i);
+    expect(body.message).toMatch(/own Gemini API key/i);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("protects /admin/stats with ADMIN_TOKEN and returns aggregate counters only", async () => {
+    const cache = new MemoryCache();
+    let callCount = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      callCount++;
+      if (callCount === 1) return modelSuccess("Physics");
+      return new Response("upstream down", { status: 404 });
+    }));
+    const env = testEnv(cache);
+
+    await callWorker(env, "/v1/analyze-routine", requestBody);
+    await worker.fetch(
+      makeRequest({ ...requestBody, images: [{ mimeType: "image/png", base64: "b3RoZXI=" }] }, "/v1/analyze-routine", "i2"),
+      env
+    );
+
+    const unauthorized = await worker.fetch(new Request("https://classbell.test/admin/stats?date=2026-12-08"), env);
+    expect(unauthorized.status).toBe(401);
+
+    const authorized = await worker.fetch(
+      new Request("https://classbell.test/admin/stats?date=2026-12-08", {
+        headers: { Authorization: "Bearer admin-secret" },
+      }),
+      env
+    );
+    const stats = await authorized.json() as {
+      analyses: number;
+      success: number;
+      failures: number;
+      successRate: number;
+      avgCallsPerAnalysis: number;
+      perModelFailures: Record<string, number>;
+    };
+    expect(authorized.status).toBe(200);
+    expect(stats.analyses).toBe(2);
+    expect(stats.success).toBe(1);
+    expect(stats.failures).toBe(1);
+    expect(stats.successRate).toBe(0.5);
+    expect(stats.avgCallsPerAnalysis).toBe(1);
+    expect(Object.keys(stats.perModelFailures).length).toBeGreaterThan(0);
   });
 });

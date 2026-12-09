@@ -21,7 +21,7 @@
     <string name="import_shared_desc">This verified routine was shared by a classmate. Import it completely offline with zero AI quota.</string>
     <string name="action_import_offline">Import Offline</string>
     <string name="privacy_consent_title">Photo analysis notice</string>
-    <string name="privacy_consent_body">Your routine photo is sent via our secure proxy to Google Gemini only to read the table. Do not include personal information. Nothing is stored on any server.</string>
+    <string name="privacy_consent_body">ClassBell needs no account; routines stay on this device. When you tap Scan/Analyze, your routine image is sent through our proxy to Google Gemini (free tier) only to read the timetable. Under Google Gemini API Unpaid Services Terms, Google may use submitted content to improve products and human reviewers may inspect it disconnected from any account—do not include confidential or personal details.</string>
     <string name="action_analyze_now">Analyze photo</string>
     <string name="action_scan_camera">Scan with camera</string>
     <string name="action_pick_gallery">Pick 1–4 photos</string>

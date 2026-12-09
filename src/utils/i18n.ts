@@ -84,7 +84,7 @@ export const STRINGS = {
     amberWarning: "Some entries are highlighted in amber. You can save now or tap any item to fix it.",
     privacyTitle: "Photo privacy notice",
     privacyBody:
-      "Your routine photo is sent via our secure proxy to Google's Gemini service only to read the table. Do not include personal information. Nothing is stored on any server by this app.",
+      "ClassBell needs no account; your routines stay on this device. When you tap Analyze, your routine image is sent via our proxy to Google Gemini (free tier) only to parse the timetable. Under Google Gemini API Unpaid Services Terms, Google may use submitted inputs/outputs to improve products and human reviewers may inspect them disconnected from any account — do not include personal or confidential information.",
     keepPhotoLabel: "Keep original photo locally for quick zoom reference",
     continueBtn: "Continue",
     cancelBtn: "Cancel",
@@ -159,7 +159,7 @@ export const STRINGS = {
     amberWarning: "হলুদ চিহ্নিত ক্লাসগুলো যাচাই করে নিলে ভালো হয়, তবে চাইলে এখনই সেভ করতে পারেন।",
     privacyTitle: "ছবির গোপনীয়তা তথ্য",
     privacyBody:
-      "আপনার রুটিনের ছবিটি কেবল টেবিল পড়ার জন্য আমাদের প্রক্সির মাধ্যমে Google Gemini-তে পাঠানো হয়। ব্যক্তিগত তথ্য যুক্ত করবেন না। কোনো সার্ভারে ছবি সংরক্ষণ করা হয় না।",
+      "ক্লাসবেলে কোনো অ্যাকাউন্ট লাগে না এবং আপনার রুটিন এই ডিভাইসেই থাকে। স্ক্যান করলে রুটিনের ছবি কেবল টেবিল পড়ার জন্য আমাদের প্রক্সির মাধ্যমে Google Gemini (ফ্রি টিয়ার)-এ পাঠানো হয়। Google Gemini Unpaid Services শর্তানুযায়ী Google পণ্যের মানোন্নয়নে এটি ব্যবহার বা অ্যাকাউন্ট-বিহীনভাবে পর্যালোচনা করতে পারে — তাই ব্যক্তিগত বা গোপনীয় তথ্য যুক্ত করবেন না।",
     keepPhotoLabel: "জুম করে দেখার জন্য মূল ছবি ফোনে সংরক্ষণ করুন",
     continueBtn: "এগিয়ে যান",
     cancelBtn: "বাতিল",
