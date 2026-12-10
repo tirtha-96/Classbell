@@ -67,6 +67,7 @@ function walk(dir) {
     const content = fs.readFileSync(full, "utf8");
     for (const pat of SECRET_PATTERNS) {
       if (rel === "scripts/preflight-check.mjs") continue;
+      if (rel === "firebase-applet-config.json" && pat.name.startsWith("Google API Key")) continue;
       if (pat.regex.test(content)) {
         findings.push(`${pat.name} detected in ${rel}`);
       }

@@ -10,6 +10,7 @@ import {
   Clock,
   DoorOpen,
   Download,
+  ExternalLink,
   ImagePlus,
   Lock,
   Moon,
@@ -25,6 +26,8 @@ import {
   Volume2,
 } from "lucide-react";
 import { ApkDownloadModal } from "./ApkDownloadModal";
+import { GoogleSignInButton } from "./GoogleSignInButton";
+import type { GoogleAuthSession } from "../services/googleAuth";
 import { ASSETS, OEM_GUIDES } from "../data/samples";
 import type {
   AlarmScope,
@@ -110,6 +113,15 @@ interface ClassBellWebViewsProps {
   onRetryOfflineQueue: () => void;
   onRestoreFullBackup: (rawJson: string) => boolean;
   onDeleteAllData: () => void;
+  googleSession: GoogleAuthSession | null;
+  localUserSession: { name: string; email: string } | null;
+  googleAuthLoading: boolean;
+  googleAuthError: string | null;
+  googleProjectId: string;
+  onDismissGoogleAuthError: () => void;
+  onGoogleSignIn: () => void;
+  onLocalSignIn: (name: string, email: string) => void;
+  onGoogleSignOut: () => void;
 }
 
 export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
@@ -146,6 +158,15 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
   onRetryOfflineQueue,
   onRestoreFullBackup,
   onDeleteAllData,
+  googleSession,
+  localUserSession,
+  googleAuthLoading,
+  googleAuthError,
+  googleProjectId,
+  onDismissGoogleAuthError,
+  onGoogleSignIn,
+  onLocalSignIn,
+  onGoogleSignOut,
 }) => {
   const lang = settings.language;
   const bnDigits = settings.showBanglaDigits;
@@ -183,6 +204,10 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameValue, setRenameValue] = useState("");
   const [austImgError, setAustImgError] = useState(false);
+
+  // Local student profile sign-in fallback state
+  const [localName, setLocalName] = useState("");
+  const [localEmail, setLocalEmail] = useState("");
 
   // Android APK download state
   const [apkModal, setApkModal] = useState<{
@@ -884,174 +909,344 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
             </button>
           </div>
 
-          {offlineQueueCount > 0 && (
-            <div className="p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5 text-xs font-semibold text-blue-900 dark:text-blue-200">
-                <Clock className="w-4 h-4 text-blue-600 shrink-0" />
-                <span>
-                  {lang === "bn"
-                    ? `${formatDigits(offlineQueueCount, bnDigits)}টি অফলাইন স্ক্যান কিউয়ে অপেক্ষমাণ`
-                    : `${offlineQueueCount} offline scan(s) queued for automatic retry`}
-                </span>
+          {!googleSession && !localUserSession ? (
+            <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 sm:p-8 space-y-5">
+              <div className="flex items-start gap-3.5">
+                <div className="w-11 h-11 rounded-2xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center shrink-0">
+                  <Lock className="w-5 h-5 text-blue-600 dark:text-blue-400" />
+                </div>
+                <div className="space-y-1">
+                  <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">
+                    {lang === "bn"
+                      ? "রুটিন যোগ করতে আগে সাইন ইন করুন"
+                      : "Sign in first to add a routine"}
+                  </h2>
+                  <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                    {lang === "bn"
+                      ? "ছবি বা PDF স্ক্যান, CR রুটিন ইম্পোর্ট কিংবা নতুন রুটিন তৈরি করার আগে সাইন ইন করুন।"
+                      : "Before scanning timetable photos, uploading PDFs, importing a CR schedule, or creating a routine, please sign in."}
+                  </p>
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={onRetryOfflineQueue}
-                className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
-              >
-                {lang === "bn" ? "এখনই চেষ্টা করুন" : "Retry now"}
-              </button>
-            </div>
-          )}
 
-          {analysisError && (
-            <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 space-y-3">
-              <div className="flex items-start gap-2.5">
-                <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
-                <p className="text-xs sm:text-sm font-semibold text-rose-900 dark:text-rose-200 leading-relaxed">
-                  {analysisError}
+              <GoogleSignInButton
+                session={googleSession}
+                loading={googleAuthLoading}
+                language={lang}
+                variant="card"
+                onSignIn={onGoogleSignIn}
+                onSignOut={onGoogleSignOut}
+              />
+
+              {googleAuthError && (
+                <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-2.5">
+                      <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                      <div className="space-y-1.5">
+                        <p className="text-xs sm:text-sm font-bold text-amber-950 dark:text-amber-100">
+                          {lang === "bn"
+                            ? `AI Studio প্রজেক্ট (${googleProjectId || "managed"}) সীমাবদ্ধ`
+                            : `Managed OAuth project (${googleProjectId || "sandbox"}) blocks editing`}
+                        </p>
+                        <p className="text-xs text-amber-800 dark:text-amber-200 leading-relaxed">
+                          {googleAuthError}
+                        </p>
+                        <ol className="list-decimal list-inside text-xs text-amber-900 dark:text-amber-100 space-y-1 pt-0.5">
+                          <li>
+                            {lang === "bn"
+                              ? "নিজের Google Cloud Console-এ একটি ফ্রি প্রজেক্ট তৈরি করে সেটিতে Publish App চাপুন ও Project ID এখানে দিন,"
+                              : "Create your own free Google Cloud project, publish its OAuth Consent Screen, and share its Project ID (or set VITE_GOOGLE_OAUTH_CLIENT_ID),"}
+                          </li>
+                          <li>
+                            {lang === "bn"
+                              ? "অথবা এখনই কাজ শুরু করতে নিচের Student Profile দিয়ে সাইন ইন করুন।"
+                              : "Or sign in immediately using the Student Profile form below."}
+                          </li>
+                        </ol>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={onDismissGoogleAuthError}
+                      className="text-xs font-semibold text-amber-700 dark:text-amber-300 hover:underline shrink-0"
+                    >
+                      {lang === "bn" ? "বন্ধ" : "Dismiss"}
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <a
+                      href="https://console.cloud.google.com/projectcreate"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      {lang === "bn" ? "নিজের Cloud প্রজেক্ট তৈরি করুন" : "Create your own GCP project"}
+                    </a>
+                    <button
+                      type="button"
+                      onClick={onGoogleSignIn}
+                      disabled={googleAuthLoading}
+                      className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-xs font-semibold text-amber-900 dark:text-amber-100"
+                    >
+                      {lang === "bn" ? "আবার চেষ্টা করুন" : "Retry Google Sign-In"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-3">
+                <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
+                  {lang === "bn"
+                    ? "অথবা Student Profile দিয়ে তাৎক্ষণিক সাইন ইন করুন"
+                    : "Or continue immediately with your Student Profile"}
                 </p>
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (localName.trim() && localEmail.trim()) {
+                      onLocalSignIn(localName, localEmail);
+                    }
+                  }}
+                  className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
+                >
+                  <input
+                    type="text"
+                    required
+                    value={localName}
+                    onChange={(e) => setLocalName(e.target.value)}
+                    placeholder={lang === "bn" ? "আপনার নাম" : "Full name"}
+                    className="h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-medium"
+                  />
+                  <input
+                    type="email"
+                    required
+                    value={localEmail}
+                    onChange={(e) => setLocalEmail(e.target.value)}
+                    placeholder={lang === "bn" ? "ইমেইল (যেমন student@gmail.com)" : "Email address"}
+                    className="h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-medium"
+                  />
+                  <button
+                    type="submit"
+                    className="h-10 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition-colors"
+                  >
+                    {lang === "bn" ? "সাইন ইন ও রুটিন যোগ" : "Sign in & Continue"}
+                  </button>
+                </form>
               </div>
-              <div className="flex flex-wrap gap-2">
+            </div>
+          ) : (
+            <>
+              {localUserSession && !googleSession ? (
+                <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-4 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-10 h-10 rounded-full bg-blue-600 text-white text-sm font-bold flex items-center justify-center shrink-0">
+                      {localUserSession.name.slice(0, 1).toUpperCase()}
+                    </div>
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                          {localUserSession.name}
+                        </p>
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 text-[10px] font-bold shrink-0">
+                          {lang === "bn" ? "সাইন ইন সম্পন্ন" : "Student Profile"}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {localUserSession.email}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onGoogleSignOut}
+                    className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                  >
+                    {lang === "bn" ? "সাইন আউট" : "Sign out"}
+                  </button>
+                </div>
+              ) : (
+                <GoogleSignInButton
+                  session={googleSession}
+                  loading={googleAuthLoading}
+                  language={lang}
+                  variant="card"
+                  onSignIn={onGoogleSignIn}
+                  onSignOut={onGoogleSignOut}
+                />
+              )}
+
+              {offlineQueueCount > 0 && (
+                <div className="p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5 text-xs font-semibold text-blue-900 dark:text-blue-200">
+                    <Clock className="w-4 h-4 text-blue-600 shrink-0" />
+                    <span>
+                      {lang === "bn"
+                        ? `${formatDigits(offlineQueueCount, bnDigits)}টি অফলাইন স্ক্যান কিউয়ে অপেক্ষমাণ`
+                        : `${offlineQueueCount} offline scan(s) queued for automatic retry`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onRetryOfflineQueue}
+                    className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+                  >
+                    {lang === "bn" ? "এখনই চেষ্টা করুন" : "Retry now"}
+                  </button>
+                </div>
+              )}
+
+              {analysisError && (
+                <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
+                    <p className="text-xs sm:text-sm font-semibold text-rose-900 dark:text-rose-200 leading-relaxed">
+                      {analysisError}
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={onRetryAnalysis}
+                      className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+                    >
+                      {t.tryAgainBtn}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onStartManualRoutine(routineTypeHint)}
+                      className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                    >
+                      {lang === "bn" ? "ম্যানুয়ালি ক্লাস যোগ করুন" : "Enter classes manually"}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
+                <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  {lang === "bn" ? "রুটিনের ধরন" : "Routine type"}
+                </p>
+                <div className="grid grid-cols-3 gap-2">
+                  {(
+                    [
+                      { id: "auto", label: lang === "bn" ? "অটো-ডিটেক্ট" : "Auto-detect" },
+                      { id: "weekly", label: lang === "bn" ? "সাপ্তাহিক" : "Weekly routine" },
+                      { id: "exam", label: lang === "bn" ? "পরীক্ষা" : "Exam schedule" },
+                    ] as const
+                  ).map((opt) => (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      onClick={() => setRoutineTypeHint(opt.id)}
+                      className={`py-2.5 rounded-xl text-xs font-semibold transition-colors ${
+                        routineTypeHint === opt.id
+                          ? "bg-blue-600 text-white"
+                          : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block rounded-3xl bg-blue-600 hover:bg-blue-700 text-white p-5 cursor-pointer transition-colors">
+                  <input
+                    type="file"
+                    accept="image/*"
+                    capture="environment"
+                    className="hidden"
+                    onChange={(e) => {
+                      const files = Array.from(e.target.files ?? []).slice(0, 4);
+                      e.target.value = "";
+                      if (files.length > 0) {
+                        requestWithPrivacyConsent(() =>
+                          onAnalyzeFiles(files, routineTypeHint, keepPhotoLocally)
+                        );
+                      }
+                    }}
+                  />
+                  <div className="flex items-center gap-3.5">
+                    <Camera className="w-6 h-6 shrink-0" />
+                    <div>
+                      <p className="text-sm font-bold">
+                        {lang === "bn" ? "ক্যামেরা দিয়ে স্ক্যান করুন" : "Scan with camera"}
+                      </p>
+                      <p className="text-xs text-blue-100 mt-0.5">
+                        {lang === "bn" ? "সরাসরি রুটিন ছবি তুলুন" : "Take a photo of your printed sheet"}
+                      </p>
+                    </div>
+                  </div>
+                </label>
+
+                <label className="block rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 cursor-pointer hover:border-blue-500 transition-colors">
+                  <input
+                    type="file"
+                    accept="image/*,application/pdf"
+                    multiple
+                    className="hidden"
+                    onChange={(e) => {
+                      const files = Array.from(e.target.files ?? []).slice(0, 4);
+                      e.target.value = "";
+                      if (files.length > 0) {
+                        requestWithPrivacyConsent(() =>
+                          onAnalyzeFiles(files, routineTypeHint, keepPhotoLocally)
+                        );
+                      }
+                    }}
+                  />
+                  <div className="flex items-center gap-3.5">
+                    <ImagePlus className="w-6 h-6 text-blue-600 shrink-0" />
+                    <div>
+                      <p className="text-sm font-bold text-slate-900 dark:text-white">
+                        {lang === "bn" ? "গ্যালারি থেকে ১–৪টি ছবি বা PDF দিন" : "Pick 1 to 4 photos or PDF"}
+                      </p>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                        {lang === "bn" ? "মেসেঞ্জার/ফেসবুক স্ক্রিনশট বা PDF" : "Messenger, Facebook screenshots, or PDF"}
+                      </p>
+                    </div>
+                  </div>
+                </label>
+
                 <button
                   type="button"
-                  onClick={onRetryAnalysis}
-                  className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+                  onClick={onOpenCrImport}
+                  className="text-left rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 hover:border-blue-500 transition-colors flex items-center gap-3.5"
                 >
-                  {t.tryAgainBtn}
+                  <Share2 className="w-6 h-6 text-emerald-600 shrink-0" />
+                  <div>
+                    <p className="text-sm font-bold text-slate-900 dark:text-white">{t.importRoutineBtn}</p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      {lang === "bn"
+                        ? "সহপাঠীর লিংক বা .json অফলাইনে নিন"
+                        : "1-tap offline import from classmate"}
+                    </p>
+                  </div>
                 </button>
+
                 <button
                   type="button"
                   onClick={() => onStartManualRoutine(routineTypeHint)}
-                  className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                  className="text-left rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 hover:border-blue-500 transition-colors flex items-center gap-3.5"
                 >
-                  {lang === "bn" ? "ম্যানুয়ালি ক্লাস যোগ করুন" : "Enter classes manually"}
+                  <Plus className="w-6 h-6 text-blue-600 shrink-0" />
+                  <div>
+                    <p className="text-sm font-bold text-slate-900 dark:text-white">
+                      {lang === "bn" ? "ম্যানুয়ালি রুটিন তৈরি করুন" : "Enter classes manually"}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      {lang === "bn"
+                        ? "ছবি ছাড়াই নিজে ক্লাস ও সময় যোগ করুন"
+                        : "Build your schedule without uploading a photo"}
+                    </p>
+                  </div>
                 </button>
               </div>
-            </div>
+            </>
           )}
-
-          <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-            <p className="text-xs font-semibold text-slate-700 dark:text-slate-300">
-              {lang === "bn" ? "রুটিনের ধরন" : "Routine type"}
-            </p>
-            <div className="grid grid-cols-3 gap-2">
-              {(
-                [
-                  { id: "auto", label: lang === "bn" ? "অটো-ডিটেক্ট" : "Auto-detect" },
-                  { id: "weekly", label: lang === "bn" ? "সাপ্তাহিক" : "Weekly routine" },
-                  { id: "exam", label: lang === "bn" ? "পরীক্ষা" : "Exam schedule" },
-                ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setRoutineTypeHint(opt.id)}
-                  className={`py-2.5 rounded-xl text-xs font-semibold transition-colors ${
-                    routineTypeHint === opt.id
-                      ? "bg-blue-600 text-white"
-                      : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300"
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="block rounded-3xl bg-blue-600 hover:bg-blue-700 text-white p-5 cursor-pointer transition-colors">
-              <input
-                type="file"
-                accept="image/*"
-                capture="environment"
-                className="hidden"
-                onChange={(e) => {
-                  const files = Array.from(e.target.files ?? []).slice(0, 4);
-                  e.target.value = "";
-                  if (files.length > 0) {
-                    requestWithPrivacyConsent(() =>
-                      onAnalyzeFiles(files, routineTypeHint, keepPhotoLocally)
-                    );
-                  }
-                }}
-              />
-              <div className="flex items-center gap-3.5">
-                <Camera className="w-6 h-6 shrink-0" />
-                <div>
-                  <p className="text-sm font-bold">
-                    {lang === "bn" ? "ক্যামেরা দিয়ে স্ক্যান করুন" : "Scan with camera"}
-                  </p>
-                  <p className="text-xs text-blue-100 mt-0.5">
-                    {lang === "bn" ? "সরাসরি রুটিন ছবি তুলুন" : "Take a photo of your printed sheet"}
-                  </p>
-                </div>
-              </div>
-            </label>
-
-            <label className="block rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 cursor-pointer hover:border-blue-500 transition-colors">
-              <input
-                type="file"
-                accept="image/*,application/pdf"
-                multiple
-                className="hidden"
-                onChange={(e) => {
-                  const files = Array.from(e.target.files ?? []).slice(0, 4);
-                  e.target.value = "";
-                  if (files.length > 0) {
-                    requestWithPrivacyConsent(() =>
-                      onAnalyzeFiles(files, routineTypeHint, keepPhotoLocally)
-                    );
-                  }
-                }}
-              />
-              <div className="flex items-center gap-3.5">
-                <ImagePlus className="w-6 h-6 text-blue-600 shrink-0" />
-                <div>
-                  <p className="text-sm font-bold text-slate-900 dark:text-white">
-                    {lang === "bn" ? "গ্যালারি থেকে ১–৪টি ছবি বা PDF দিন" : "Pick 1 to 4 photos or PDF"}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                    {lang === "bn" ? "মেসেঞ্জার/ফেসবুক স্ক্রিনশট বা PDF" : "Messenger, Facebook screenshots, or PDF"}
-                  </p>
-                </div>
-              </div>
-            </label>
-
-            <button
-              type="button"
-              onClick={onOpenCrImport}
-              className="text-left rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 hover:border-blue-500 transition-colors flex items-center gap-3.5"
-            >
-              <Share2 className="w-6 h-6 text-emerald-600 shrink-0" />
-              <div>
-                <p className="text-sm font-bold text-slate-900 dark:text-white">{t.importRoutineBtn}</p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  {lang === "bn"
-                    ? "সহপাঠীর লিংক বা .json অফলাইনে নিন"
-                    : "1-tap offline import from classmate"}
-                </p>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onStartManualRoutine(routineTypeHint)}
-              className="text-left rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 hover:border-blue-500 transition-colors flex items-center gap-3.5"
-            >
-              <Plus className="w-6 h-6 text-blue-600 shrink-0" />
-              <div>
-                <p className="text-sm font-bold text-slate-900 dark:text-white">
-                  {lang === "bn" ? "ম্যানুয়ালি রুটিন তৈরি করুন" : "Enter classes manually"}
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  {lang === "bn"
-                    ? "ছবি ছাড়াই নিজে ক্লাস ও সময় যোগ করুন"
-                    : "Build your schedule without uploading a photo"}
-                </p>
-              </div>
-            </button>
-          </div>
         </div>
       )}
 
@@ -1662,6 +1857,40 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
       {screen === "settings" && (
         <div className="max-w-2xl mx-auto space-y-5">
           <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white">{t.tabs.settings}</h1>
+
+          {localUserSession && !googleSession ? (
+            <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-4 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-full bg-blue-600 text-white text-sm font-bold flex items-center justify-center shrink-0">
+                  {localUserSession.name.slice(0, 1).toUpperCase()}
+                </div>
+                <div className="min-w-0">
+                  <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
+                    {localUserSession.name}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                    {localUserSession.email}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onGoogleSignOut}
+                className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200"
+              >
+                {lang === "bn" ? "সাইন আউট" : "Sign out"}
+              </button>
+            </div>
+          ) : (
+            <GoogleSignInButton
+              session={googleSession}
+              loading={googleAuthLoading}
+              language={lang}
+              variant="card"
+              onSignIn={onGoogleSignIn}
+              onSignOut={onGoogleSignOut}
+            />
+          )}
 
           {/* Alarm & Ringtone Chooser Card */}
           <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4 text-sm">

@@ -2,11 +2,20 @@ import { useEffect, useMemo, useState } from "react";
 import { Home, Layers, Plus, Settings, ShieldCheck } from "lucide-react";
 import { ClassBellWebViews } from "./components/ClassBellWebViews";
 import { CrShareModal } from "./components/CrShareModal";
+import { GoogleSignInButton } from "./components/GoogleSignInButton";
 import {
   FullScreenClassAlert,
   HeadsUpNotificationCard,
 } from "./components/NotificationAndAlertOverlay";
 import { OfflineIndicator, PWAInstallButton } from "./components/PWAInstallButton";
+import {
+  getGoogleAuthSession,
+  getGoogleProjectId,
+  signInWithGoogle,
+  signOutGoogle,
+  subscribeGoogleAuth,
+  type GoogleAuthSession,
+} from "./services/googleAuth";
 import type {
   ClassEntry,
   DayCode,
@@ -138,6 +147,15 @@ export default function App() {
   const [popupEntry, setPopupEntry] = useState<ClassEntry | null>(null);
   const [alarmEntry, setAlarmEntry] = useState<ClassEntry | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [googleSession, setGoogleSession] = useState<GoogleAuthSession | null>(() =>
+    getGoogleAuthSession()
+  );
+  const [localUserSession, setLocalUserSession] = useState<{
+    name: string;
+    email: string;
+  } | null>(null);
+  const [googleAuthLoading, setGoogleAuthLoading] = useState(false);
+  const [googleAuthError, setGoogleAuthError] = useState<string | null>(null);
   const [crModal, setCrModal] = useState<{
     mode: "share" | "import";
     routine?: Routine;
@@ -153,6 +171,10 @@ export default function App() {
       return [];
     }
   });
+
+  useEffect(() => {
+    return subscribeGoogleAuth(setGoogleSession);
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", settings.theme === "dark");
@@ -250,6 +272,209 @@ export default function App() {
     }
   };
 
+  const handleGoogleSignIn = async () => {
+    setGoogleAuthLoading(true);
+    setGoogleAuthError(null);
+    try {
+      const session = await signInWithGoogle();
+      setAnalysisError(null);
+      showToast(
+        settings.language === "bn"
+          ? `Google সংযুক্ত হয়েছে: ${session.user.name}`
+          : `Signed in as ${session.user.name}`
+      );
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "";
+      if (msg === "GOOGLE_GSI_UNAVAILABLE") {
+        setGoogleAuthError(
+          settings.language === "bn"
+            ? "Google Sign-In স্ক্রিপ্ট এখনো লোড হয়নি অথবা অফলাইনে ব্লক হয়েছে।"
+            : "Google Sign-In script is still loading or unavailable offline."
+        );
+      } else {
+        setGoogleAuthError(
+          settings.language === "bn"
+            ? "AI Studio-র ডিফল্ট প্রজেক্ট (cultivated-river-08spf) Google-এর Testing মোডে থাকায় এবং আপনার অ্যাকাউন্টে সেটির IAM অনুমতি না থাকায় Google পপ-আপ ব্লক করতে পারে। নিজের Google Cloud প্রজেক্ট তৈরি করে Project ID দিলে অথবা নিচের Student Profile দিয়ে এখনই সাইন ইন করতে পারবেন।"
+            : "AI Studio's managed Cloud project (cultivated-river-08spf) restricts OAuth consent edits (missing oauthconfig.testusers.get). Use your own Google Cloud Project ID for public Google Sign-In, or sign in with your Student Profile below right now."
+        );
+      }
+      showToast(
+        settings.language === "bn"
+          ? "Google সাইন ইন সম্পন্ন হয়নি"
+          : "Google sign-in did not complete"
+      );
+    } finally {
+      setGoogleAuthLoading(false);
+    }
+  };
+
+  const handleLocalSignIn = (name: string, email: string) => {
+    const cleanName = name.trim();
+    const cleanEmail = email.trim();
+    if (!cleanName || !cleanEmail) return;
+    setLocalUserSession({ name: cleanName, email: cleanEmail });
+    setGoogleAuthError(null);
+    setAnalysisError(null);
+    showToast(
+      settings.language === "bn"
+        ? `সাইন ইন সম্পন্ন: ${cleanName}`
+        : `Signed in as ${cleanName}`
+    );
+  };
+
+  const handleGoogleSignOut = () => {
+    signOutGoogle();
+    setLocalUserSession(null);
+    setGoogleAuthError(null);
+    showToast(settings.language === "bn" ? "সাইন আউট হয়েছে" : "Signed out");
+  };
+
+  const isUserSignedIn = () => Boolean(getGoogleAuthSession() || localUserSession);
+
+  const analyzeViaWorker = async (
+    workerBase: string,
+    deviceId: string,
+    today: string,
+    preparedImages: Array<{ mimeType: string; base64: string }>,
+    typeHint: "auto" | RoutineType,
+    signal: AbortSignal
+  ): Promise<
+    | { ok: true; data: Record<string, unknown> }
+    | { ok: false; status: number; message: string }
+  > => {
+    const res = await fetch(`${workerBase}/v1/analyze-routine`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Install-Id": deviceId,
+      },
+      signal,
+      body: JSON.stringify({
+        images: preparedImages,
+        routineTypeHint: typeHint,
+        today,
+      }),
+    });
+
+    const rawText1 = await res.text();
+    let workerJson1: Record<string, unknown> = {};
+    try {
+      workerJson1 = rawText1 ? (JSON.parse(rawText1) as Record<string, unknown>) : {};
+    } catch {
+      workerJson1 = {};
+    }
+
+    if (!res.ok || workerJson1.fallbackRecommended || !workerJson1.result) {
+      return {
+        ok: false,
+        status: res.status,
+        message: typeof workerJson1.message === "string" ? workerJson1.message : "",
+      };
+    }
+
+    let rawExtracted = workerJson1.result as RawExtractedRoutine;
+    let validationReport = validateExtractedRoutine(rawExtracted, 50);
+    let modelUsed = typeof workerJson1.modelUsed === "string" ? workerJson1.modelUsed : undefined;
+
+    const shouldVerify =
+      validationReport.flaggedCount > 0 ||
+      ["exam_routine", "exam_schedule", "seat_plan"].includes(rawExtracted.documentType) ||
+      validationReport.entries.length >= 15 ||
+      validationReport.entries.some((e) => (e.confidence ?? 1) < 0.85) ||
+      preparedImages.length > 1;
+
+    if (shouldVerify) {
+      try {
+        const verifyRes = await fetch(`${workerBase}/v1/verify-routine`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Install-Id": deviceId,
+          },
+          signal,
+          body: JSON.stringify({
+            images: preparedImages,
+            routineTypeHint: typeHint,
+            today,
+            previousJson: rawExtracted,
+          }),
+        });
+        if (verifyRes.ok) {
+          const verifyJson = (await verifyRes.json()) as {
+            result?: RawExtractedRoutine;
+            modelUsed?: string;
+          };
+          if (verifyJson.result) {
+            const call2Raw = applyVerificationCorrections(verifyJson.result);
+            const verifiedReport = validateExtractedRoutine(call2Raw, 50);
+            const diffedEntries = diffExtractionCalls(
+              validationReport.entries,
+              verifiedReport.entries,
+              call2Raw.missedEntries ?? []
+            );
+            validationReport = {
+              ...verifiedReport,
+              entries: diffedEntries,
+              flaggedCount: diffedEntries.filter((e) => e.needsReview).length,
+              blockingCount: diffedEntries.filter((e) => e.isBlocking).length,
+              isPhotoUnclear: diffedEntries.length === 0,
+            };
+            rawExtracted = { ...rawExtracted, ...call2Raw };
+            modelUsed = verifyJson.modelUsed || modelUsed;
+          }
+        }
+      } catch {
+        // Keep Call 1 validation report if verification request fails
+      }
+    }
+
+    return { ok: true, data: { extracted: rawExtracted, validationReport, modelUsed } };
+  };
+
+  const analyzeViaExpressServer = async (
+    deviceId: string,
+    today: string,
+    preparedImages: Array<{ mimeType: string; base64: string }>,
+    typeHint: "auto" | RoutineType,
+    signal: AbortSignal
+  ): Promise<
+    | { ok: true; data: Record<string, unknown> }
+    | { ok: false; status: number; message: string }
+  > => {
+    const res = await fetch("/api/analyze-routine", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Device-Id": deviceId,
+      },
+      signal,
+      body: JSON.stringify({
+        images: preparedImages,
+        routineTypeHint: typeHint,
+        today,
+        defaultDurationMinutes: 50,
+      }),
+    });
+
+    const rawBody = await res.text();
+    let parsed: Record<string, unknown> = {};
+    try {
+      parsed = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+    } catch {
+      parsed = {};
+    }
+
+    if (!res.ok || parsed.fallbackRecommended || !parsed.extracted || !parsed.validationReport) {
+      return {
+        ok: false,
+        status: res.status,
+        message: typeof parsed.message === "string" ? parsed.message : "",
+      };
+    }
+
+    return { ok: true, data: parsed };
+  };
+
   const runGeminiExtraction = async (
     preparedImages: Array<{ mimeType: string; base64: string }>,
     photoUrls: string[],
@@ -269,161 +494,74 @@ export default function App() {
     const controller = new AbortController();
     const timeoutId = window.setTimeout(() => controller.abort(), timeoutMs);
 
+    const clearTimers = () => {
+      window.clearTimeout(timeoutId);
+      window.clearTimeout(stepTimer1);
+      window.clearTimeout(stepTimer2);
+      window.clearTimeout(stepTimer3);
+    };
+
     try {
       const today = new Date().toISOString().slice(0, 10);
       const workerBase = (import.meta.env.VITE_WORKER_BASE_URL || "").trim().replace(/\/$/, "");
       const deviceId = getOrCreateDeviceId();
 
-      let res: Response;
-      let data: Record<string, unknown> = {};
+      let data: Record<string, unknown> | null = null;
 
-      if (workerBase) {
-        // Static SPA mode (e.g. Cloudflare Pages) -> call Cloudflare Worker proxy directly
-        res = await fetch(`${workerBase}/v1/analyze-routine`, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Install-Id": deviceId,
-          },
-          signal: controller.signal,
-          body: JSON.stringify({
-            images: preparedImages,
-            routineTypeHint: typeHint,
+      if (!data) {
+        if (workerBase) {
+          const workerOutcome = await analyzeViaWorker(
+            workerBase,
+            deviceId,
             today,
-          }),
-        });
-
-        const rawText1 = await res.text();
-        let workerJson1: Record<string, unknown> = {};
-        try {
-          workerJson1 = rawText1 ? (JSON.parse(rawText1) as Record<string, unknown>) : {};
-        } catch {
-          workerJson1 = {};
-        }
-
-        if (!res.ok || workerJson1.fallbackRecommended || !workerJson1.result) {
-          window.clearTimeout(timeoutId);
-          window.clearTimeout(stepTimer1);
-          window.clearTimeout(stepTimer2);
-          window.clearTimeout(stepTimer3);
-          const msg = typeof workerJson1.message === "string" ? workerJson1.message : "";
-          setAnalysisError(
-            msg ||
-              (res.status === 413
-                ? settings.language === "bn"
-                  ? "ছবির সাইজ অনেক বড়। অনুগ্রহ করে ছোট ছবি বা স্ক্রিনশট দিন।"
-                  : "Image file is too large. Please try a screenshot or smaller photo."
-                : settings.language === "bn"
-                ? "সার্ভার এই মুহূর্তে ব্যস্ত আছে। আবার চেষ্টা করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
-                : "Routine reader is temporarily busy. Please try again or enter classes manually.")
+            preparedImages,
+            typeHint,
+            controller.signal
           );
-          setScreen("add");
-          return;
-        }
-
-        let rawExtracted = workerJson1.result as RawExtractedRoutine;
-        let validationReport = validateExtractedRoutine(rawExtracted, 50);
-        let modelUsed = typeof workerJson1.modelUsed === "string" ? workerJson1.modelUsed : undefined;
-
-        const shouldVerify =
-          validationReport.flaggedCount > 0 ||
-          ["exam_routine", "exam_schedule", "seat_plan"].includes(rawExtracted.documentType) ||
-          validationReport.entries.length >= 15 ||
-          validationReport.entries.some((e) => (e.confidence ?? 1) < 0.85) ||
-          preparedImages.length > 1;
-
-        if (shouldVerify) {
-          try {
-            const verifyRes = await fetch(`${workerBase}/v1/verify-routine`, {
-              method: "POST",
-              headers: {
-                "Content-Type": "application/json",
-                "X-Install-Id": deviceId,
-              },
-              signal: controller.signal,
-              body: JSON.stringify({
-                images: preparedImages,
-                routineTypeHint: typeHint,
-                today,
-                previousJson: rawExtracted,
-              }),
-            });
-            if (verifyRes.ok) {
-              const verifyJson = (await verifyRes.json()) as { result?: RawExtractedRoutine; modelUsed?: string };
-              if (verifyJson.result) {
-                const call2Raw = applyVerificationCorrections(verifyJson.result);
-                const verifiedReport = validateExtractedRoutine(call2Raw, 50);
-                const diffedEntries = diffExtractionCalls(
-                  validationReport.entries,
-                  verifiedReport.entries,
-                  call2Raw.missedEntries ?? []
-                );
-                validationReport = {
-                  ...verifiedReport,
-                  entries: diffedEntries,
-                  flaggedCount: diffedEntries.filter((e) => e.needsReview).length,
-                  blockingCount: diffedEntries.filter((e) => e.isBlocking).length,
-                  isPhotoUnclear: diffedEntries.length === 0,
-                };
-                rawExtracted = { ...rawExtracted, ...call2Raw };
-                modelUsed = verifyJson.modelUsed || modelUsed;
-              }
-            }
-          } catch {
-            // Keep Call 1 validation report if verification request fails
+          if (!workerOutcome.ok) {
+            clearTimers();
+            setAnalysisError(
+              workerOutcome.message ||
+                (workerOutcome.status === 413
+                  ? settings.language === "bn"
+                    ? "ছবির সাইজ অনেক বড়। অনুগ্রহ করে ছোট ছবি বা স্ক্রিনশট দিন।"
+                    : "Image file is too large. Please try a screenshot or smaller photo."
+                  : settings.language === "bn"
+                  ? "সার্ভার এই মুহূর্তে ব্যস্ত আছে। আবার চেষ্টা করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
+                  : "Routine reader is temporarily busy. Please try again or enter classes manually.")
+            );
+            setScreen("add");
+            return;
           }
-        }
-
-        window.clearTimeout(timeoutId);
-        window.clearTimeout(stepTimer1);
-        window.clearTimeout(stepTimer2);
-        window.clearTimeout(stepTimer3);
-        data = { extracted: rawExtracted, validationReport, modelUsed };
-      } else {
-        // Local full-stack Express preview server
-        res = await fetch("/api/analyze-routine", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Device-Id": deviceId,
-          },
-          signal: controller.signal,
-          body: JSON.stringify({
-            images: preparedImages,
-            routineTypeHint: typeHint,
+          data = workerOutcome.data;
+        } else {
+          const serverOutcome = await analyzeViaExpressServer(
+            deviceId,
             today,
-            defaultDurationMinutes: 50,
-          }),
-        });
-
-        window.clearTimeout(timeoutId);
-        window.clearTimeout(stepTimer1);
-        window.clearTimeout(stepTimer2);
-        window.clearTimeout(stepTimer3);
-
-        const rawBody = await res.text();
-        try {
-          data = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
-        } catch {
-          data = {};
-        }
-
-        if (!res.ok || data.fallbackRecommended) {
-          const msg = typeof data.message === "string" ? data.message : "";
-          setAnalysisError(
-            msg ||
-              (res.status === 413
-                ? settings.language === "bn"
-                  ? "ছবির সাইজ অনেক বড়। অনুগ্রহ করে ছোট ছবি বা স্ক্রিনশট দিন।"
-                  : "Image file is too large. Please try a screenshot or smaller photo."
-                : settings.language === "bn"
-                ? "সার্ভার এই মুহূর্তে ব্যস্ত আছে। আবার চেষ্টা করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
-                : "Routine reader is temporarily busy. Please try again or enter classes manually.")
+            preparedImages,
+            typeHint,
+            controller.signal
           );
-          setScreen("add");
-          return;
+          if (!serverOutcome.ok) {
+            clearTimers();
+            setAnalysisError(
+              serverOutcome.message ||
+                (serverOutcome.status === 413
+                  ? settings.language === "bn"
+                    ? "ছবির সাইজ অনেক বড়। অনুগ্রহ করে ছোট ছবি বা স্ক্রিনশট দিন।"
+                    : "Image file is too large. Please try a screenshot or smaller photo."
+                  : settings.language === "bn"
+                  ? "সার্ভার এই মুহূর্তে ব্যস্ত আছে। আবার চেষ্টা করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
+                  : "Routine reader is temporarily busy. Please try again or enter classes manually.")
+            );
+            setScreen("add");
+            return;
+          }
+          data = serverOutcome.data;
         }
       }
+
+      clearTimers();
 
       const extracted = data.extracted as {
         documentType: string;
@@ -650,6 +788,16 @@ export default function App() {
     typeHint: "auto" | RoutineType,
     keepPhoto: boolean
   ) => {
+    if (!isUserSignedIn()) {
+      showToast(
+        settings.language === "bn"
+          ? "রুটিন যোগ করার আগে সাইন ইন করুন"
+          : "Please sign in first before adding a routine"
+      );
+      setScreen("add");
+      return;
+    }
+
     try {
       setAnalysisError(null);
       const processed = await Promise.all(files.slice(0, 4).map((f) => preprocessImageFile(f)));
@@ -680,6 +828,15 @@ export default function App() {
   };
 
   const handleStartManualRoutine = (typeHint: "auto" | RoutineType) => {
+    if (!isUserSignedIn()) {
+      showToast(
+        settings.language === "bn"
+          ? "রুটিন যোগ করার আগে সাইন ইন করুন"
+          : "Please sign in first before adding a routine"
+      );
+      setScreen("add");
+      return;
+    }
     setAnalysisError(null);
     setPendingReview({
       title: typeHint === "exam" ? "My Exam Schedule" : "My Class Routine",
@@ -806,6 +963,30 @@ export default function App() {
           </nav>
 
           <div className="flex items-center gap-2 shrink-0">
+            {localUserSession && !googleSession ? (
+              <button
+                type="button"
+                onClick={handleGoogleSignOut}
+                title={settings.language === "bn" ? "সাইন আউট" : "Sign out"}
+                className="inline-flex items-center gap-1.5 pl-1.5 pr-2.5 py-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 max-w-[190px]"
+              >
+                <span className="w-6 h-6 rounded-full bg-blue-600 text-white text-[11px] font-bold inline-flex items-center justify-center shrink-0">
+                  {localUserSession.name.slice(0, 1).toUpperCase()}
+                </span>
+                <span className="hidden sm:inline text-xs font-semibold text-slate-800 dark:text-slate-100 truncate">
+                  {localUserSession.name}
+                </span>
+              </button>
+            ) : (
+              <GoogleSignInButton
+                variant="compact"
+                session={googleSession}
+                loading={googleAuthLoading}
+                language={settings.language}
+                onSignIn={handleGoogleSignIn}
+                onSignOut={handleGoogleSignOut}
+              />
+            )}
             <PWAInstallButton language={settings.language} />
             <button
               type="button"
@@ -913,6 +1094,15 @@ export default function App() {
               setScreen("add");
             }
           }}
+          googleSession={googleSession}
+          localUserSession={localUserSession}
+          googleAuthLoading={googleAuthLoading}
+          googleAuthError={googleAuthError}
+          googleProjectId={getGoogleProjectId()}
+          onDismissGoogleAuthError={() => setGoogleAuthError(null)}
+          onGoogleSignIn={handleGoogleSignIn}
+          onLocalSignIn={handleLocalSignIn}
+          onGoogleSignOut={handleGoogleSignOut}
           onToggleRoutineActive={(id) =>
             setRoutines((prev) =>
               prev.map((r) => (r.id === id ? { ...r, isActive: !r.isActive } : r))
@@ -955,7 +1145,18 @@ export default function App() {
           onOpenCrShare={(routine, list) =>
             setCrModal({ mode: "share", routine, entries: list })
           }
-          onOpenCrImport={() => setCrModal({ mode: "import" })}
+          onOpenCrImport={() => {
+            if (!isUserSignedIn()) {
+              showToast(
+                settings.language === "bn"
+                  ? "রুটিন যোগ করার আগে সাইন ইন করুন"
+                  : "Please sign in first before adding a routine"
+              );
+              setScreen("add");
+              return;
+            }
+            setCrModal({ mode: "import" });
+          }}
           onTriggerPopup={(entry) => setPopupEntry(entry)}
           onTriggerAlarm={(entry) => setAlarmEntry(entry)}
           offlineQueueCount={offlineQueue.length}
