@@ -46,7 +46,8 @@ data class UserSettings(
     val classRingtoneUri: String = "builtin:morning_bell",
     val examRingtoneUri: String = "builtin:exam_alert_tone",
     val selectedAlarmCourseKeysCsv: String = "",
-    val biweeklyWeekAStartDateIso: String? = null
+    val biweeklyWeekAStartDateIso: String? = null,
+    val weekStartDay: String = "SAT"
 )
 
 class SettingsDataStore(private val context: Context) {
@@ -78,6 +79,7 @@ class SettingsDataStore(private val context: Context) {
         val EXAM_RINGTONE_URI = stringPreferencesKey("exam_ringtone_uri")
         val ALARM_COURSES_CSV = stringPreferencesKey("alarm_courses_csv")
         val BIWEEKLY_WEEK_A = stringPreferencesKey("biweekly_week_a_iso")
+        val WEEK_START_DAY = stringPreferencesKey("week_start_day")
     }
 
     val settingsFlow: Flow<UserSettings> = context.dataStore.data.map { prefs ->
@@ -114,7 +116,8 @@ class SettingsDataStore(private val context: Context) {
             classRingtoneUri = prefs[Keys.CLASS_RINGTONE_URI] ?: "builtin:morning_bell",
             examRingtoneUri = prefs[Keys.EXAM_RINGTONE_URI] ?: "builtin:exam_alert_tone",
             selectedAlarmCourseKeysCsv = prefs[Keys.ALARM_COURSES_CSV] ?: "",
-            biweeklyWeekAStartDateIso = prefs[Keys.BIWEEKLY_WEEK_A]
+            biweeklyWeekAStartDateIso = prefs[Keys.BIWEEKLY_WEEK_A],
+            weekStartDay = prefs[Keys.WEEK_START_DAY]?.uppercase()?.takeIf { it == "SAT" || it == "SUN" } ?: "SAT"
         )
     }
 
@@ -158,6 +161,7 @@ class SettingsDataStore(private val context: Context) {
             } else {
                 prefs.remove(Keys.BIWEEKLY_WEEK_A)
             }
+            prefs[Keys.WEEK_START_DAY] = if (updated.weekStartDay.equals("SUN", ignoreCase = true)) "SUN" else "SAT"
         }
     }
 

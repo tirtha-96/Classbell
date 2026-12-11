@@ -21,6 +21,23 @@ export const SUBJECT_ACCENTS = [
   { bg: "bg-rose-600", soft: "bg-rose-50 dark:bg-rose-950/40", text: "text-rose-700 dark:text-rose-300", border: "border-rose-200 dark:border-rose-800/60" },
 ];
 
+export function normalizeBanglaDigits(input: string | number): string {
+  const str = String(input);
+  const map: Record<string, string> = {
+    "০": "0",
+    "১": "1",
+    "২": "2",
+    "৩": "3",
+    "৪": "4",
+    "৫": "5",
+    "৬": "6",
+    "৭": "7",
+    "৮": "8",
+    "৯": "9",
+  };
+  return str.replace(/[০-৯]/g, (d) => map[d] ?? d);
+}
+
 export function formatDigits(input: string | number, banglaDigits: boolean): string {
   const str = String(input);
   if (!banglaDigits) return str;
@@ -82,9 +99,9 @@ export const STRINGS = {
     addMissingClass: "Add missing class",
     whichSection: "Which section or group is yours?",
     amberWarning: "Some entries are highlighted in amber. You can save now or tap any item to fix it.",
-    privacyTitle: "Photo privacy notice",
+    privacyTitle: "Before your first scan",
     privacyBody:
-      "ClassBell needs no account; your routines stay on this device. When you tap Analyze, your routine image is sent via our proxy to Google Gemini (free tier) only to parse the timetable. Under Google Gemini API Unpaid Services Terms, Google may use submitted inputs/outputs to improve products and human reviewers may inspect them disconnected from any account — do not include personal or confidential information.",
+      "When you scan, this image will be sent to Google's AI to read the routine. If your name or roll number is visible in the photo, you may cover or crop it out first.",
     keepPhotoLabel: "Keep original photo locally for quick zoom reference",
     continueBtn: "Continue",
     cancelBtn: "Cancel",
@@ -129,6 +146,44 @@ export const STRINGS = {
       reliable: "Reliable",
       settings: "Settings",
     },
+    scanErrorActions: {
+      manualAdd: "Add manually",
+      crImport: "Import from CR",
+      useOwnKey: "Use your own key",
+      useSharedFallback: "Use shared free scan",
+    },
+    scanErrors: {
+      DAILY_CAP_REACHED:
+        "Today's free scans are finished. Try again tomorrow. You can add classes manually or import from CR now.",
+      QUOTA_EXHAUSTED:
+        "Today's free scans are finished. Try again tomorrow. You can add classes manually or import from CR now.",
+      AI_DISABLED:
+        "AI scanning is off right now. Your saved routines and alarms still work normally. Add classes manually or import from CR.",
+      AI_UNAVAILABLE:
+        "AI scanning is off right now. Your saved routines and alarms still work normally. Add classes manually or import from CR.",
+      RATE_LIMITED: "You are trying too fast. Please wait a moment and try again.",
+      INVALID_USER_KEY:
+        "Your API key is not working. Fix or delete your key in Settings.",
+      NETWORK_OFFLINE:
+        "No internet connection. Your photo is saved and will scan automatically when back online.",
+    },
+    byok: {
+      title: "Your own Gemini API key (optional)",
+      warning:
+        "This key stays on your phone only. Never share it with anyone. When active, your own Google account's free-tier limits and terms apply.",
+      inputPlaceholder: "Paste your AIza... Gemini API key",
+      saveBtn: "Save key",
+      testBtn: "Test key",
+      deleteBtn: "Delete key",
+      savedLabel: "Active key on this device",
+      guideTitle: "How to get a free key in 3 steps:",
+      guideSteps: [
+        "Open Google AI Studio (aistudio.google.com) and sign in with Google.",
+        "Tap 'Get API key' → 'Create API key' in a free project.",
+        "Copy the key starting with AIza and paste it above.",
+      ],
+      openAiStudioBtn: "Open aistudio.google.com",
+    },
   },
   bn: {
     brand: "ক্লাসবেল",
@@ -147,7 +202,7 @@ export const STRINGS = {
     skipToday: "আজ বাদ দিন",
     skippedLabel: "আজকের জন্য বাদ",
     vacationBanner: "ছুটির মোড চালু — রিমাইন্ডার সাময়িক বন্ধ",
-    permissionWarning: "রিমাইন্ডার ঠিকমতো কাজ নাও করতে পারে। অনুমতি ঠিক করতে রिलाয়্যাবিলিটি চেকলিস্ট দেখুন।",
+    permissionWarning: "রিমাইন্ডার ঠিকমতো কাজ নাও করতে পারে। অনুমতি ঠিক করতে নির্ভরযোগ্যতা চেকলিস্ট দেখুন।",
     shareWithClassmates: "সহপাঠীদের সাথে রুটিন শেয়ার করুন",
     crShareSub: "ক্লাসের সবার জন্য ছোট .json ফাইল বা লিংক তৈরি হয় — ১ ট্যাপে অফলাইনে ইম্পোর্ট করা যায়, কোনো কোটা লাগে না।",
     copyShareLink: "মেসেঞ্জার / হোয়াটসঅ্যাপ লিংক কপি",
@@ -157,9 +212,9 @@ export const STRINGS = {
     addMissingClass: "বাদ পড়া ক্লাস যোগ করুন",
     whichSection: "আপনার শাখা বা সেকশন কোনটি?",
     amberWarning: "হলুদ চিহ্নিত ক্লাসগুলো যাচাই করে নিলে ভালো হয়, তবে চাইলে এখনই সেভ করতে পারেন।",
-    privacyTitle: "ছবির গোপনীয়তা তথ্য",
+    privacyTitle: "স্ক্যান করার আগে জেনে নিন",
     privacyBody:
-      "ক্লাসবেলে কোনো অ্যাকাউন্ট লাগে না এবং আপনার রুটিন এই ডিভাইসেই থাকে। স্ক্যান করলে রুটিনের ছবি কেবল টেবিল পড়ার জন্য আমাদের প্রক্সির মাধ্যমে Google Gemini (ফ্রি টিয়ার)-এ পাঠানো হয়। Google Gemini Unpaid Services শর্তানুযায়ী Google পণ্যের মানোন্নয়নে এটি ব্যবহার বা অ্যাকাউন্ট-বিহীনভাবে পর্যালোচনা করতে পারে — তাই ব্যক্তিগত বা গোপনীয় তথ্য যুক্ত করবেন না।",
+      "স্ক্যান করলে ছবিটা Google এর AI তে পাঠানো হবে। ছবিতে নাম বা রোল নম্বর থাকলে চাইলে আগে ঢেকে বা কেটে নিন।",
     keepPhotoLabel: "জুম করে দেখার জন্য মূল ছবি ফোনে সংরক্ষণ করুন",
     continueBtn: "এগিয়ে যান",
     cancelBtn: "বাতিল",
@@ -204,6 +259,44 @@ export const STRINGS = {
       reliable: "নির্ভরযোগ্যতা",
       settings: "সেটিংস",
     },
+    scanErrorActions: {
+      manualAdd: "ম্যানুয়ালি যোগ করুন",
+      crImport: "CR থেকে ইমপোর্ট",
+      useOwnKey: "নিজের key ব্যবহার করুন",
+      useSharedFallback: "শেয়ার করা ফ্রি স্ক্যান ব্যবহার করুন",
+    },
+    scanErrors: {
+      DAILY_CAP_REACHED:
+        "আজকের ফ্রি স্ক্যান শেষ। কাল আবার চেষ্টা করুন। এখন ম্যানুয়ালি যোগ করতে পারেন বা CR থেকে ইমপোর্ট করতে পারেন।",
+      QUOTA_EXHAUSTED:
+        "আজকের ফ্রি স্ক্যান শেষ। কাল আবার চেষ্টা করুন। এখন ম্যানুয়ালি যোগ করতে পারেন বা CR থেকে ইমপোর্ট করতে পারেন।",
+      AI_DISABLED:
+        "এই মুহূর্তে AI স্ক্যান বন্ধ আছে। আপনার সেভ করা রুটিন আর অ্যালার্ম ঠিকমতো চলবে। ম্যানুয়ালি যোগ করুন বা CR থেকে ইমপোর্ট করুন।",
+      AI_UNAVAILABLE:
+        "এই মুহূর্তে AI স্ক্যান বন্ধ আছে। আপনার সেভ করা রুটিন আর অ্যালার্ম ঠিকমতো চলবে। ম্যানুয়ালি যোগ করুন বা CR থেকে ইমপোর্ট করুন।",
+      RATE_LIMITED: "একটু বেশি দ্রুত চেষ্টা করছেন। কিছুক্ষণ পর আবার চেষ্টা করুন।",
+      INVALID_USER_KEY:
+        "আপনার দেওয়া API key কাজ করছে না। Settings থেকে key ঠিক করুন অথবা মুছে ফেলুন।",
+      NETWORK_OFFLINE:
+        "ইন্টারনেট নেই। ছবিটা সেভ রাখা হলো, অনলাইনে এলে নিজে থেকেই স্ক্যান হবে।",
+    },
+    byok: {
+      title: "নিজের Gemini API key (ঐচ্ছিক)",
+      warning:
+        "এই key শুধু আপনার ফোনে থাকে। কাউকে শেয়ার করবেন না। key ব্যবহার করলে আপনার নিজের Google অ্যাকাউন্টের ফ্রি লিমিট আর শর্ত প্রযোজ্য।",
+      inputPlaceholder: "আপনার AIza... Gemini API key দিন",
+      saveBtn: "Key সেভ করুন",
+      testBtn: "Key যাচাই",
+      deleteBtn: "Key মুছুন",
+      savedLabel: "এই ডিভাইসে সেভ করা key",
+      guideTitle: "৩ ধাপে ফ্রি key তৈরির নিয়ম:",
+      guideSteps: [
+        "Google AI Studio (aistudio.google.com) খুলুন এবং Google অ্যাকাউন্ট দিয়ে সাইন ইন করুন।",
+        "'Get API key' → 'Create API key' বাটনে চাপ দিন।",
+        "AIza দিয়ে শুরু হওয়া key কপি করে ওপরে পেস্ট করুন।",
+      ],
+      openAiStudioBtn: "aistudio.google.com খুলুন",
+    },
   },
 };
 
@@ -231,20 +324,32 @@ export function getGreetingAndTimeForTimeZone(
       hour12: false,
     }).formatToParts(date);
     const hourPart = parts.find((p) => p.type === "hour")?.value;
+    const minutePart = parts.find((p) => p.type === "minute")?.value;
+    let minute = date.getMinutes();
     if (hourPart !== undefined) {
       const parsed = Number(hourPart);
       if (!Number.isNaN(parsed)) {
         hour = parsed === 24 ? 0 : parsed;
       }
     }
+    if (minutePart !== undefined) {
+      const parsedMin = Number(minutePart);
+      if (!Number.isNaN(parsedMin)) {
+        minute = parsedMin;
+      }
+    }
 
-    const displayRaw = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      hour: "numeric",
-      minute: "2-digit",
-      hour12: true,
-    }).format(date);
-    formattedTime = formatDigits(displayRaw, banglaDigits);
+    if (lang === "bn") {
+      formattedTime = formatMinutes12h(hour * 60 + minute, "bn", banglaDigits);
+    } else {
+      const displayRaw = new Intl.DateTimeFormat("en-US", {
+        timeZone,
+        hour: "numeric",
+        minute: "2-digit",
+        hour12: true,
+      }).format(date);
+      formattedTime = formatDigits(displayRaw, banglaDigits);
+    }
   } catch {
     hour = date.getHours();
     formattedTime = formatMinutes12h(hour * 60 + date.getMinutes(), lang, banglaDigits);

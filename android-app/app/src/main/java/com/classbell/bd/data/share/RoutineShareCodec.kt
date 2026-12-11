@@ -87,47 +87,69 @@ object RoutineShareCodec {
         return "classbell://import?data=$encoded"
     }
 
+    private const val MAX_INPUT_CHARS = 128 * 1024
+    private const val MAX_DECODED_BYTES = 256 * 1024
+    private const val MAX_SHARED_ENTRIES = 300
+
     fun importFromTextOrLink(input: String): Pair<RoutineEntity, List<ClassEntryEntity>> {
-        val jsonText = if (input.trim().startsWith("classbell://")) {
-            val dataParam = input.substringAfter("data=").substringBefore("&")
+        val trimmed = input.trim()
+        require(trimmed.isNotEmpty()) { "Empty routine input." }
+        require(trimmed.length <= MAX_INPUT_CHARS) { "Shared routine payload is too large." }
+
+        val jsonText = if (trimmed.startsWith("classbell://")) {
+            val dataParam = trimmed.substringAfter("data=").substringBefore("&")
+            require(dataParam.isNotEmpty() && dataParam.length <= MAX_INPUT_CHARS) { "Invalid shared routine link." }
             val compressed = Base64.decode(dataParam, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
             val inflater = Inflater().apply { setInput(compressed) }
-            val out = ByteArrayOutputStream()
-            val buf = ByteArray(1024)
-            while (!inflater.finished()) {
-                val count = inflater.inflate(buf)
-                if (count == 0) break
-                out.write(buf, 0, count)
+            try {
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(1024)
+                var total = 0
+                while (!inflater.finished()) {
+                    val count = inflater.inflate(buf)
+                    if (count == 0) break
+                    total += count
+                    require(total <= MAX_DECODED_BYTES) { "Shared routine link expands beyond safe size limit." }
+                    out.write(buf, 0, count)
+                }
+                out.toString(Charsets.UTF_8.name())
+            } finally {
+                inflater.end()
             }
-            inflater.end()
-            out.toString(Charsets.UTF_8.name())
         } else {
-            input
+            trimmed
         }
 
+        require(jsonText.length <= MAX_DECODED_BYTES) { "Shared routine JSON is too large." }
+
         val pkg = json.decodeFromString<SharedRoutinePackage>(jsonText)
+        require(pkg.entries.size <= MAX_SHARED_ENTRIES) { "Shared routine contains too many entries." }
+
         val routineId = "shared-${UUID.randomUUID().toString().take(8)}"
         val routine = RoutineEntity(
             id = routineId,
-            title = pkg.title,
+            title = pkg.title.trim().take(120).ifEmpty { "Shared Routine" },
             type = runCatching { RoutineType.valueOf(pkg.type) }.getOrDefault(RoutineType.WEEKLY),
             createdAt = System.currentTimeMillis(),
-            selectedSectionsCsv = pkg.sections.joinToString(","),
+            selectedSectionsCsv = pkg.sections.map { it.trim().take(40) }.filter { it.isNotEmpty() }.take(30).joinToString(","),
             isActive = true
         )
-        val entries = pkg.entries.mapIndexed { idx, p ->
+        val entries = pkg.entries.mapIndexedNotNull { idx, p ->
+            val name = p.n.trim().take(120)
+            if (name.isEmpty()) return@mapIndexedNotNull null
+            if (p.st !in 0..1440 || p.en !in 0..1440 || p.en <= p.st) return@mapIndexedNotNull null
             ClassEntryEntity(
                 id = "$routineId-$idx",
                 routineId = routineId,
                 kind = runCatching { EntryKind.valueOf(p.k) }.getOrDefault(EntryKind.CLASS),
-                subjectName = p.n,
-                subjectCode = p.c,
-                teacher = p.t,
-                room = p.r,
-                building = p.b,
-                section = p.s,
+                subjectName = name,
+                subjectCode = p.c?.trim()?.take(40)?.ifEmpty { null },
+                teacher = p.t?.trim()?.take(80)?.ifEmpty { null },
+                room = p.r?.trim()?.take(40)?.ifEmpty { null },
+                building = p.b?.trim()?.take(80)?.ifEmpty { null },
+                section = p.s?.trim()?.take(40)?.ifEmpty { null },
                 dayOfWeek = p.d?.let { runCatching { DayCode.valueOf(it) }.getOrNull() },
-                dateIso = p.dt,
+                dateIso = p.dt?.trim()?.take(16)?.ifEmpty { null },
                 startMinutes = p.st,
                 endMinutes = p.en,
                 colorSeed = p.cs,

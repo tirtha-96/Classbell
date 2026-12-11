@@ -1,5 +1,3 @@
-import firebaseConfig from "../../firebase-applet-config.json";
-
 export const GOOGLE_OAUTH_SCOPES = ["openid", "email", "profile"] as const;
 
 export interface GoogleUserProfile {
@@ -60,23 +58,23 @@ function notifyListeners() {
   }
 }
 
+let testClientIdOverride: string | null = null;
+
 export function getGoogleOAuthClientId(): string {
+  if (testClientIdOverride !== null) return testClientIdOverride;
   const fromEnv =
     typeof import.meta !== "undefined" && import.meta.env?.VITE_GOOGLE_OAUTH_CLIENT_ID
       ? String(import.meta.env.VITE_GOOGLE_OAUTH_CLIENT_ID).trim()
       : "";
-  if (fromEnv) return fromEnv;
-  const fromConfig =
-    firebaseConfig && typeof firebaseConfig.oAuthClientId === "string"
-      ? firebaseConfig.oAuthClientId.trim()
-      : "";
-  return fromConfig;
+  return fromEnv;
+}
+
+export function isGoogleOAuthConfigured(): boolean {
+  return Boolean(getGoogleOAuthClientId());
 }
 
 export function getGoogleProjectId(): string {
-  return firebaseConfig && typeof firebaseConfig.projectId === "string"
-    ? firebaseConfig.projectId.trim()
-    : "";
+  return "";
 }
 
 export function getGoogleAuthSession(): GoogleAuthSession | null {
@@ -250,7 +248,12 @@ export function signOutGoogle(): void {
   }
 }
 
+export function __setGoogleOAuthClientIdForTests(clientId: string | null): void {
+  testClientIdOverride = clientId;
+}
+
 export function __resetGoogleAuthForTests(): void {
   currentSession = null;
+  testClientIdOverride = null;
   listeners.clear();
 }

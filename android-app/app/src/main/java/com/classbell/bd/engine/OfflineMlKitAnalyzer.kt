@@ -30,7 +30,8 @@ class OfflineMlKitAnalyzer : RoutineAnalyzer {
         context: Context,
         imageUris: List<Uri>,
         typeHint: RoutineTypeHint,
-        defaultDurationMinutes: Int
+        defaultDurationMinutes: Int,
+        allowSmallImages: Boolean
     ): AnalysisOutcome = withContext(Dispatchers.Default) {
         val uri = imageUris.firstOrNull()
             ?: return@withContext AnalysisOutcome.PhotoNotClear("No image provided.")
@@ -45,13 +46,15 @@ class OfflineMlKitAnalyzer : RoutineAnalyzer {
         }.getOrNull()
 
         if (visionText == null) {
-            return@withContext AnalysisOutcome.PhotoNotClear("Could not read text offline. Check internet or enter classes manually.")
+            return@withContext AnalysisOutcome.PhotoNotClear(
+                "অফলাইন স্ক্যান শুধু ইংরেজি রুটিনের জন্য। লেখা পড়া যায়নি — ইন্টারনেট চালু করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
+            )
         }
 
         val fullText = visionText.text
         if (banglaUnicodeRegex.containsMatchIn(fullText)) {
             return@withContext AnalysisOutcome.OfflineBanglaNotice(
-                "Bangla routines need internet for the first read. Please connect briefly or add classes manually below."
+                "অফলাইন স্ক্যান শুধু ইংরেজি রুটিনের জন্য (বাংলা লেখা সাপোর্ট করে না)। বাংলা রুটিনের জন্য অনুগ্রহ করে ম্যানুয়ালি ক্লাস যোগ করুন অথবা ইন্টারনেট চালু করে স্ক্যান করুন।"
             )
         }
 
@@ -86,7 +89,7 @@ class OfflineMlKitAnalyzer : RoutineAnalyzer {
                         subjectName = subject.take(40),
                         confidence = 0.65,
                         needsReview = true,
-                        reviewReason = "Parsed offline — verify room and times",
+                        reviewReason = "Parsed offline (English only) — verify room and times",
                         sourceText = rowText
                     )
                 )
@@ -95,14 +98,14 @@ class OfflineMlKitAnalyzer : RoutineAnalyzer {
 
         if (parsedEntries.isEmpty()) {
             return@withContext AnalysisOutcome.PhotoNotClear(
-                "Offline scanner could not detect a clear English timetable. Try again online or add classes manually."
+                "অফলাইন স্ক্যান শুধু ইংরেজি রুটিনের জন্য — পরিষ্কার ইংরেজি রুটিন পাওয়া যায়নি। বাংলা রুটিনের জন্য ম্যানুয়ালি ক্লাস যোগ করুন অথবা অনলাইনে চেষ্টা করুন।"
             )
         }
 
         val dto = ExtractedRoutineDto(
             documentType = "weekly_class_routine",
-            title = "Offline Scanned Routine",
-            warnings = listOf("Read offline via on-device text scanner. Please review every entry."),
+            title = "Offline Scanned Routine (EN)",
+            warnings = listOf("অফলাইন স্ক্যান শুধু ইংরেজি রুটিনের জন্য। প্রতিটি এন্ট্রি যাচাই করুন।"),
             entries = parsedEntries
         )
         val report = RoutineValidator.validate(dto, defaultDurationMinutes)
@@ -110,7 +113,7 @@ class OfflineMlKitAnalyzer : RoutineAnalyzer {
             extracted = dto,
             validationReport = report,
             usedOfflineFallback = true,
-            offlineMessage = "Internet or AI quota unavailable right now — read offline on your phone. Please double-check each entry."
+            offlineMessage = "অফলাইন স্ক্যান (শুধু ইংরেজি রুটিনের জন্য) সম্পন্ন হয়েছে। প্রতিটি এন্ট্রি যাচাই করুন।"
         )
     }
 }

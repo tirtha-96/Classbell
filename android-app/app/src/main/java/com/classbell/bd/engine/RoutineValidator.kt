@@ -25,6 +25,14 @@ data class FieldDisagreement(
     val read2: String?
 )
 
+data class ValidationFlag(
+    val code: String,
+    val severity: String,
+    val reasonEn: String,
+    val reasonBn: String,
+    val suggestedEndMinutes: Int? = null
+)
+
 data class ValidatedEntry(
     val dto: ExtractedEntryDto,
     val resolvedDayCode: String?,
@@ -34,6 +42,7 @@ data class ValidatedEntry(
     val isBlocking: Boolean,
     val blockingReasons: List<String>,
     val reviewTier: String = "info",
+    val flags: List<ValidationFlag> = emptyList(),
     val isBiweekly: Boolean,
     val hasAlternative: Boolean,
     val needsConfirmation: Boolean,
@@ -63,6 +72,25 @@ object RoutineValidator {
         "WED" to "Wednesday",
         "THU" to "Thursday",
         "FRI" to "Friday"
+    )
+    private val DAY_BN_NAME = mapOf(
+        "SAT" to "শনিবার",
+        "SUN" to "রবিবার",
+        "MON" to "সোমবার",
+        "TUE" to "মঙ্গলবার",
+        "WED" to "বুধবার",
+        "THU" to "বৃহস্পতিবার",
+        "FRI" to "শুক্রবার"
+    )
+    private val KNOWN_SHORT_SUBJECT_ACRONYMS = setOf(
+        "ICT", "BGS", "PHY", "CHE", "BIO", "MAT", "ENG", "BAN", "BNG", "ECO", "ACC",
+        "FIN", "MGT", "BUS", "LAW", "CSE", "EEE", "ECE", "BBA", "MBA", "HSC", "SSC",
+        "ART", "PE", "GK", "IT", "CS", "AI", "ME", "CE", "TE", "IPE", "SWE", "MIS",
+        "SOC", "GEO", "HIS", "REL", "AGR", "LAB"
+    )
+    private val NON_GREGORIAN_RE = Regex(
+        """বৈশাখ|জ্যৈষ্ঠ|আষাঢ়|আষাঢ়|শ্রাবণ|ভাদ্র|আশ্বিন|কার্তিক|অগ্রহায়ণ|অগ্রহায়ণ|পৌষ|মাঘ|ফাল্গুন|চৈত্র|বঙ্গাব্দ|মহররম|সফর|রবিউল|জমাদিউল|রজব|শাবান|রমজান|শাওয়াল|শাওয়াল|জিলকদ|জিলহজ|হিজরি|\b(?:hijri|muharram|safar|rajab|shaban|ramadan|shawwal|dhul)\b""",
+        RegexOption.IGNORE_CASE
     )
     private val FULL_DAY_TO_CODE = mapOf(
         "SATURDAY" to "SAT",
@@ -332,7 +360,64 @@ object RoutineValidator {
 
     fun expandDayCodes(raw: String?): List<String> = expandDayCodesDetailed(raw).days
 
-    fun validate(raw: ExtractedRoutineDto, defaultDurationMinutes: Int = 50): ValidationReport {
+    fun computeWeekdayFromIsoDate(rawDate: String?): String? {
+        val iso = normalizeDateForComparison(rawDate)
+        val parsed = runCatching { LocalDate.parse(iso) }.getOrNull() ?: return null
+        return when (parsed.dayOfWeek.value) {
+            1 -> "MON"
+            2 -> "TUE"
+            3 -> "WED"
+            4 -> "THU"
+            5 -> "FRI"
+            6 -> "SAT"
+            7 -> "SUN"
+            else -> null
+        }
+    }
+
+    fun looksLikeTeacherInitialsOnly(subjectName: String?, subjectCode: String?): Boolean {
+        if (!subjectCode.isNullOrBlank()) return false
+        val trimmed = subjectName?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        if (Regex("""^(?:Dr\.?|Prof\.?|Md\.?|Mr\.?|Ms\.?|Mrs\.?)\s*[A-Z](?:\.?\s*[A-Z]){0,3}\.?$""", RegexOption.IGNORE_CASE).matches(trimmed)) {
+            return true
+        }
+        if (Regex("""^[A-Z]\.(?:\s*[A-Z]\.){1,3}$""").matches(trimmed)) return true
+        if (Regex("""^[A-Z]{2,3}$""").matches(trimmed) && trimmed !in KNOWN_SHORT_SUBJECT_ACRONYMS) return true
+        return false
+    }
+
+    fun detectPrintedSubjectCode(sourceText: String?): String? {
+        if (sourceText.isNullOrBlank()) return null
+        val text = normalizeDigits(sourceText)
+        Regex("""\b([A-Z]{2,5}[-\s]?\d{3,4}[A-Z]?)\b""").find(text)?.let { m ->
+            val cand = m.groupValues[1].trim()
+            if (!Regex("""^(?:ROOM|HALL|LAB|SEC|GRP|ROLL|PAGE|DAY)\b""", RegexOption.IGNORE_CASE).containsMatchIn(cand)) {
+                return cand
+            }
+        }
+        Regex("""(?:code|sub\.?\s*code|কোড|বিষয়\s*কোড)\s*[:#-]?\s*(\d{3,6})\b""", RegexOption.IGNORE_CASE).find(text)?.let {
+            return it.groupValues[1]
+        }
+        Regex("""(?<!(?:room|rm|hall|roll|কক্ষ|রোল)\s*)\((\d{3,6})\)""", RegexOption.IGNORE_CASE).find(text)?.let {
+            return it.groupValues[1]
+        }
+        return null
+    }
+
+    private fun formatMinutes12h(mins: Int): String {
+        val totalH = (mins / 60) % 24
+        val m = mins % 60
+        val period = if (totalH >= 12) "PM" else "AM"
+        val h12 = if (totalH % 12 == 0) 12 else totalH % 12
+        return "%02d:%02d %s".format(Locale.US, h12, m, period)
+    }
+
+    fun validate(
+        raw: ExtractedRoutineDto,
+        defaultDurationMinutes: Int = 50,
+        todayIso: String = LocalDate.now().format(DateTimeFormatter.ISO_LOCAL_DATE)
+    ): ValidationReport {
         val mergedDocWarnings = (raw.warnings + raw.documentIssues).filter { it.isNotBlank() }
 
         if (raw.documentType == "unknown" || raw.documentType == "not_a_routine" || raw.entries.isEmpty()) {
@@ -419,24 +504,49 @@ object RoutineValidator {
         for ((entry, dayUnconfirmed) in deduplicated) {
             val reasons = mutableListOf<String>()
             val blockingReasons = mutableListOf<String>()
+            val flags = mutableListOf<ValidationFlag>()
             var isHardUnclear = false
 
-            if (!entry.reviewReason.isNullOrBlank()) reasons.add(entry.reviewReason)
-            if (dayUnconfirmed) reasons.add("Day shorthand convention unconfirmed")
-            if (entry.verdict == "uncertain") reasons.add("Second read marked uncertain — confirm")
-            if (entry.verdict == "not_in_image") reasons.add("Second read did not find this in image — confirm")
+            fun addFlag(flag: ValidationFlag) {
+                if (flags.none { it.code == flag.code && it.reasonEn == flag.reasonEn }) flags.add(flag)
+            }
+
+            if (!entry.reviewReason.isNullOrBlank()) {
+                val rr = entry.reviewReason.trim()
+                reasons.add(rr)
+                addFlag(ValidationFlag("MODEL_REVIEW_NOTE", "amber", rr, "যাচাই প্রয়োজন: $rr"))
+            }
+            if (dayUnconfirmed) {
+                reasons.add("Day shorthand convention unconfirmed")
+                addFlag(ValidationFlag("UNCONFIRMED_DAY_SHORTHAND", "amber", "Day shorthand convention unconfirmed", "দিনের সংক্ষিপ্ত কোড নিশ্চিত নয়"))
+            }
+            if (entry.verdict == "uncertain") {
+                reasons.add("Second read marked uncertain — confirm")
+                addFlag(ValidationFlag("SECOND_READ_UNCERTAIN", "amber", "Second read marked uncertain — confirm", "দ্বিতীয় যাচাইয়ে অনিশ্চিত — মিলিয়ে নিন"))
+            }
+            if (entry.verdict == "not_in_image") {
+                reasons.add("Second read did not find this in image — confirm")
+                addFlag(ValidationFlag("SECOND_READ_NOT_IN_IMAGE", "amber", "Second read did not find this in image — confirm", "দ্বিতীয় যাচাইয়ে ছবিতে পাওয়া যায়নি — মিলিয়ে নিন"))
+            }
 
             val normalizedDay = expandDayCodes(entry.dayOfWeek).firstOrNull()
 
             var effectiveStart = entry.startTime
             var effectiveEnd = entry.endTime
-            if (effectiveStart.isNullOrBlank() && entry.periodNumber != null) {
+            var periodLegendMissing = false
+            if (entry.periodNumber != null) {
                 val legend = periodMap[entry.periodNumber]
                 if (legend != null) {
-                    effectiveStart = legend.startTime
+                    if (effectiveStart.isNullOrBlank()) effectiveStart = legend.startTime
                     if (effectiveEnd.isNullOrBlank()) effectiveEnd = legend.endTime
-                } else {
-                    reasons.add("Period ${entry.periodNumber} time legend missing")
+                } else if (effectiveStart.isNullOrBlank() || periodMap.isNotEmpty()) {
+                    periodLegendMissing = true
+                    val msgEn = "Period ${entry.periodNumber} time legend missing"
+                    val msgBn = "${entry.periodNumber} নং পিরিয়ডের সময় তালিকা পাওয়া যায়নি"
+                    reasons.add(msgEn)
+                    blockingReasons.add(msgEn)
+                    isHardUnclear = true
+                    addFlag(ValidationFlag("PERIOD_LEGEND_MISSING", "red", msgEn, msgBn))
                 }
             }
 
@@ -467,7 +577,7 @@ object RoutineValidator {
                     parsedEnd = endToken.minutes
                     if (!endToken.hasExplicitMeridiem && safeStart >= parsedEnd && endToken.rawHour in 1..11) {
                         val candidatePmEnd = (endToken.rawHour + 12) * 60 + endToken.minute
-                        val allowEveningShift = endToken.rawHour <= 6 || safeStart >= 12 * 60 || entryEveningCue
+                        val allowEveningShift = endToken.rawHour <= 6 || entryEveningCue
                         if (allowEveningShift && candidatePmEnd - safeStart <= 240) {
                             parsedEnd = candidatePmEnd
                         }
@@ -482,22 +592,49 @@ object RoutineValidator {
                 timeMissing = true
                 isHardUnclear = true
                 reasons.add("Start time missing")
-                blockingReasons.add("Missing start time")
+                if (!periodLegendMissing) {
+                    blockingReasons.add("Missing start time")
+                    addFlag(ValidationFlag("MISSING_START_TIME", "red", "Start time missing", "শুরুর সময় পাওয়া যায়নি"))
+                }
             }
 
             if (entry.kind.lowercase(Locale.US) in nonClassBreaks) {
                 continue
             }
 
-            if (!timeMissing && safeStart >= parsedEnd) {
-                reasons.add("Start time is not before end time")
+            var endBeforeStartHandled = false
+            if (!timeMissing && endToken != null && safeStart >= parsedEnd) {
+                endBeforeStartHandled = true
+                val pmCandidate = if (parsedEnd < 12 * 60) parsedEnd + 12 * 60 else -1
+                val pmDuration = pmCandidate - safeStart
+                if (pmCandidate in 0 until (24 * 60) && pmDuration in 20..240) {
+                    val sugText = formatMinutes12h(pmCandidate)
+                    val msgEn = "End before start — did you mean $sugText?"
+                    val msgBn = "শেষের সময় শুরুর আগে — এটি কি $sugText হবে?"
+                    reasons.add(msgEn)
+                    addFlag(ValidationFlag("END_BEFORE_START_PM_FIX", "amber", msgEn, msgBn, pmCandidate))
+                } else {
+                    val msgEn = "Start time is not before end time"
+                    val msgBn = "শেষের সময় শুরুর সময়ের আগে"
+                    reasons.add(msgEn)
+                    blockingReasons.add(msgEn)
+                    isHardUnclear = true
+                    addFlag(ValidationFlag("END_BEFORE_START", "red", msgEn, msgBn))
+                }
             }
-            val duration = parsedEnd - safeStart
-            if (!timeMissing && (duration < 20 || duration > 240)) {
-                reasons.add("Duration unusual (${duration}m)")
-            }
-            if (!timeMissing && (safeStart < 6 * 60 || safeStart > 23 * 60)) {
-                reasons.add("Time outside 06:00–23:00")
+            if (!timeMissing) {
+                val effectiveEndForBounds = if (endBeforeStartHandled) safeStart else parsedEnd
+                if (safeStart < 6 * 60 || safeStart > 22 * 60 || effectiveEndForBounds > 22 * 60) {
+                    reasons.add("Time outside 06:00–22:00")
+                    addFlag(ValidationFlag("TIME_OUT_OF_BOUNDS", "amber", "Time outside 06:00–22:00", "সময় সকাল ৬টা–রাত ১০টার বাইরে"))
+                }
+                if (!endBeforeStartHandled) {
+                    val duration = parsedEnd - safeStart
+                    if (duration < 20 || duration > 240) {
+                        reasons.add("Duration unusual (${duration}m)")
+                        addFlag(ValidationFlag("DURATION_OUT_OF_BOUNDS", "amber", "Duration unusual (${duration}m)", "অস্বাভাবিক সময়কাল ($duration মিনিট)"))
+                    }
+                }
             }
 
             val trimmedName = entry.subjectName?.trim().orEmpty()
@@ -508,26 +645,88 @@ object RoutineValidator {
                 reasons.add("Subject name missing")
                 blockingReasons.add("Unreadable entry")
                 isHardUnclear = true
+                addFlag(ValidationFlag("MISSING_SUBJECT", "red", "Subject name missing", "বিষয়ের নাম পাওয়া যায়নি"))
+            } else {
+                if (trimmedCode.isEmpty()) {
+                    val printedCode = detectPrintedSubjectCode(entry.sourceText)
+                    if (printedCode != null) {
+                        val msgEn = "Subject code (\"$printedCode\") printed in cell but not extracted"
+                        val msgBn = "বিষয় কোড (\"$printedCode\") আলাদাভাবে পড়া যায়নি"
+                        reasons.add(msgEn)
+                        addFlag(ValidationFlag("MISSING_SUBJECT_CODE", "amber", msgEn, msgBn))
+                    }
+                }
+                if (looksLikeTeacherInitialsOnly(trimmedName, trimmedCode)) {
+                    val msgEn = "\"$trimmedName\" looks like teacher initials, not a subject"
+                    val msgBn = "\"$trimmedName\" শিক্ষকের নামের সংক্ষিপ্ত রূপ মনে হচ্ছে"
+                    reasons.add(msgEn)
+                    addFlag(ValidationFlag("SUBJECT_LOOKS_LIKE_TEACHER_INITIALS", "amber", msgEn, msgBn))
+                }
             }
 
             if (entry.confidence < 0.6) {
-                reasons.add("Unreadable confidence (${(entry.confidence * 100).toInt()}%)")
+                val pct = (entry.confidence * 100).toInt()
+                reasons.add("Unreadable confidence ($pct%)")
                 blockingReasons.add("Unreadable entry")
                 isHardUnclear = true
+                addFlag(ValidationFlag("UNREADABLE_CONFIDENCE", "red", "Unreadable text ($pct% confidence)", "লেখা অস্পষ্ট ($pct% নিশ্চিত)"))
             } else if (entry.confidence < 0.85) {
-                reasons.add("Low confidence (${(entry.confidence * 100).toInt()}%)")
+                val pct = (entry.confidence * 100).toInt()
+                reasons.add("Low confidence ($pct%)")
+                addFlag(ValidationFlag("LOW_CONFIDENCE", "amber", "Low confidence ($pct%) — check against photo", "কম নিশ্চিত ($pct%) — মূল ছবি মিলিয়ে নিন"))
             }
 
             val isExamLike = raw.documentType == "exam_routine" || raw.documentType == "exam_schedule" || raw.documentType == "seat_plan" || entry.kind == "exam"
+            val normIsoDate = normalizeDateForComparison(entry.date)
+            val validIsoDate = if (Regex("""^\d{4}-\d{2}-\d{2}$""").matches(normIsoDate)) normIsoDate else null
+            val nonGregorianRaw = when {
+                !entry.rawDateText.isNullOrBlank() && validIsoDate == null -> entry.rawDateText.trim()
+                validIsoDate == null && !entry.date.isNullOrBlank() && NON_GREGORIAN_RE.containsMatchIn(entry.date) -> entry.date.trim()
+                else -> null
+            }
+            if (nonGregorianRaw != null) {
+                val msgEn = "Bangla/Hijri date (\"$nonGregorianRaw\") — enter Gregorian date"
+                val msgBn = "বঙ্গাব্দ/হিজরি তারিখ (\"$nonGregorianRaw\") — ইংরেজি তারিখ দিন"
+                reasons.add(msgEn)
+                blockingReasons.add(msgEn)
+                isHardUnclear = true
+                addFlag(ValidationFlag("NON_GREGORIAN_DATE", "red", msgEn, msgBn))
+            }
+            if (validIsoDate != null && normalizedDay != null) {
+                val expectedDay = computeWeekdayFromIsoDate(validIsoDate)
+                if (expectedDay != null && expectedDay != normalizedDay) {
+                    val msgEn = "Date $validIsoDate is ${DAY_FULL_NAME[expectedDay]}, not ${DAY_FULL_NAME[normalizedDay]}"
+                    val msgBn = "$validIsoDate তারিখটি ${DAY_BN_NAME[expectedDay]}, ${DAY_BN_NAME[normalizedDay]} নয়"
+                    reasons.add(msgEn)
+                    blockingReasons.add(msgEn)
+                    isHardUnclear = true
+                    addFlag(ValidationFlag("WEEKDAY_DATE_MISMATCH", "red", msgEn, msgBn))
+                }
+            }
+            if (isExamLike && validIsoDate != null && validIsoDate < todayIso) {
+                val msgEn = "Exam date ($validIsoDate) is in the past"
+                val msgBn = "পরীক্ষার তারিখ ($validIsoDate) পেরিয়ে গেছে"
+                reasons.add(msgEn)
+                addFlag(ValidationFlag("EXAM_DATE_IN_PAST", "amber", msgEn, msgBn))
+            }
             if (!isExamLike && normalizedDay == null) {
                 reasons.add("Day of week missing")
                 blockingReasons.add("Missing day of week")
                 isHardUnclear = true
+                addFlag(ValidationFlag("MISSING_DAY", "red", "Day of week missing", "বার (দিন) পাওয়া যায়নি"))
             }
-            if (isExamLike && entry.date.isNullOrBlank()) {
+            if (isExamLike && validIsoDate == null && entry.date.isNullOrBlank() && normalizedDay == null && nonGregorianRaw == null) {
                 reasons.add("Exam date missing")
                 blockingReasons.add("Missing exam date")
                 isHardUnclear = true
+                addFlag(ValidationFlag("MISSING_EXAM_DATE", "red", "Exam date missing", "পরীক্ষার তারিখ পাওয়া যায়নি"))
+            }
+
+            if (normalizedDay == "FRI") {
+                addFlag(ValidationFlag("FRIDAY_ENTRY", "info", "Friday session — kept as printed", "শুক্রবারের ক্লাস — রুটিন অনুযায়ী রাখা হয়েছে"))
+            }
+            if (entry.isDittoNormalized) {
+                addFlag(ValidationFlag("DITTO_NORMALIZED", "info", "Expanded from ditto mark above", "উপরের \"ঐ\" চিহ্ন থেকে পূরণ করা হয়েছে"))
             }
 
             if (isHardUnclear) hardUnclearCount++
@@ -560,9 +759,11 @@ object RoutineValidator {
             val isCombinedGroup = (resolvedGroupTag != null && Regex("""[/,&+]""").containsMatchIn(resolvedGroupTag)) ||
                 (!entry.groupLabel.isNullOrBlank() && Regex("""[/,&+]""").containsMatchIn(entry.groupLabel))
             val verdictNeedsConfirm = entry.verdict == "uncertain" || entry.verdict == "not_in_image"
+            val hasRedFlag = flags.any { it.severity == "red" }
+            val hasAmberFlag = flags.any { it.severity == "amber" }
             val reviewTier = when {
-                blockingReasons.isNotEmpty() || isHardUnclear || timeMissing -> "red"
-                reasons.isNotEmpty() || entry.needsReview || resolvedAlt || verdictNeedsConfirm ||
+                hasRedFlag || blockingReasons.isNotEmpty() || isHardUnclear || timeMissing -> "red"
+                hasAmberFlag || reasons.isNotEmpty() || entry.needsReview || resolvedAlt || verdictNeedsConfirm ||
                     entry.confidence < 0.85 -> "amber"
                 else -> "info"
             }
@@ -574,6 +775,7 @@ object RoutineValidator {
                 ValidatedEntry(
                     dto = entry.copy(
                         dayOfWeek = normalizedDay,
+                        date = validIsoDate ?: entry.date,
                         subjectName = resolvedName,
                         kind = resolvedKind,
                         groupTag = resolvedGroupTag,
@@ -583,11 +785,12 @@ object RoutineValidator {
                     ),
                     resolvedDayCode = normalizedDay,
                     startMinutes = safeStart,
-                    endMinutes = parsedEnd.coerceAtLeast(safeStart + 20),
+                    endMinutes = if (endBeforeStartHandled) parsedEnd else parsedEnd.coerceAtLeast(safeStart + 20),
                     timeMissing = timeMissing,
-                    isBlocking = blockingReasons.isNotEmpty(),
+                    isBlocking = blockingReasons.isNotEmpty() || hasRedFlag,
                     blockingReasons = blockingReasons,
                     reviewTier = reviewTier,
+                    flags = flags,
                     isBiweekly = resolvedBiweekly,
                     hasAlternative = resolvedAlt,
                     needsConfirmation = verdictNeedsConfirm,
@@ -623,34 +826,45 @@ object RoutineValidator {
             }
         }
 
-        // Overlap and duplicate same-day checks
+        // Rule 4: Same group/section/shift/stream overlap and duplicate same-day checks
         for (i in initial.indices) {
             for (j in i + 1 until initial.size) {
                 val a = initial[i]
                 val b = initial[j]
-                val sameSlot = (a.resolvedDayCode != null && a.resolvedDayCode == b.resolvedDayCode) ||
-                    (a.dto.date != null && a.dto.date == b.dto.date)
-                val sameSection = (a.dto.section ?: "") == (b.dto.section ?: "")
-                if (!sameSlot || !sameSection) continue
+                val sameSlot = if (!a.dto.date.isNullOrBlank() && !b.dto.date.isNullOrBlank()) {
+                    a.dto.date == b.dto.date
+                } else {
+                    a.resolvedDayCode != null && a.resolvedDayCode == b.resolvedDayCode
+                }
+                val sameSection = (a.dto.section ?: "").trim().lowercase(Locale.US) == (b.dto.section ?: "").trim().lowercase(Locale.US)
+                val sameShift = (a.dto.shift ?: "").trim().lowercase(Locale.US) == (b.dto.shift ?: "").trim().lowercase(Locale.US)
+                val sameStream = (a.dto.stream ?: "").trim().lowercase(Locale.US) == (b.dto.stream ?: "").trim().lowercase(Locale.US)
+                if (!sameSlot || !sameSection || !sameShift || !sameStream) continue
 
-                val overlaps = !a.timeMissing && !b.timeMissing && a.startMinutes < b.endMinutes && b.startMinutes < a.endMinutes
+                val aValidRange = !a.timeMissing && a.endMinutes > a.startMinutes
+                val bValidRange = !b.timeMissing && b.endMinutes > b.startMinutes
+                val overlaps = aValidRange && bValidRange && a.startMinutes < b.endMinutes && b.startMinutes < a.endMinutes
                 if (overlaps) {
-                    if (a.dto.kind == "lab" && b.dto.kind == "lab") {
-                        val aSingle = !a.dto.groupTag.isNullOrBlank() && !Regex("""[/,&+]""").containsMatchIn(a.dto.groupTag!!)
-                        val bSingle = !b.dto.groupTag.isNullOrBlank() && !Regex("""[/,&+]""").containsMatchIn(b.dto.groupTag!!)
-                        if (aSingle && bSingle && a.dto.groupTag != b.dto.groupTag) continue
-                    }
+                    val aSingle = !a.dto.groupTag.isNullOrBlank() && !Regex("""[/,&+]""").containsMatchIn(a.dto.groupTag!!)
+                    val bSingle = !b.dto.groupTag.isNullOrBlank() && !Regex("""[/,&+]""").containsMatchIn(b.dto.groupTag!!)
+                    if (aSingle && bSingle && a.dto.groupTag != b.dto.groupTag) continue
                     if (a.hasAlternative || b.hasAlternative) continue
 
+                    val aMsgEn = "Overlaps with ${b.dto.subjectName ?: "another class"}"
+                    val aMsgBn = "${b.dto.subjectName ?: "অন্য ক্লাস"}-এর সাথে সময় মিলে গেছে"
+                    val bMsgEn = "Overlaps with ${a.dto.subjectName ?: "another class"}"
+                    val bMsgBn = "${a.dto.subjectName ?: "অন্য ক্লাস"}-এর সাথে সময় মিলে গেছে"
                     initial[i] = a.copy(
                         needsReview = true,
                         reviewTier = if (a.reviewTier == "red") "red" else "amber",
-                        reviewReason = listOfNotNull(a.reviewReason, "Overlaps with ${b.dto.subjectName ?: "another class"}").joinToString("; ")
+                        flags = a.flags + ValidationFlag("OVERLAP", "amber", aMsgEn, aMsgBn),
+                        reviewReason = listOfNotNull(a.reviewReason, aMsgEn).joinToString("; ")
                     )
                     initial[j] = b.copy(
                         needsReview = true,
                         reviewTier = if (b.reviewTier == "red") "red" else "amber",
-                        reviewReason = listOfNotNull(b.reviewReason, "Overlaps with ${a.dto.subjectName ?: "another class"}").joinToString("; ")
+                        flags = b.flags + ValidationFlag("OVERLAP", "amber", bMsgEn, bMsgBn),
+                        reviewReason = listOfNotNull(b.reviewReason, bMsgEn).joinToString("; ")
                     )
                 } else {
                     val sameGroup = (a.dto.groupTag ?: "") == (b.dto.groupTag ?: "")
@@ -658,8 +872,19 @@ object RoutineValidator {
                     val bKey = (b.dto.subjectCode ?: b.dto.subjectName ?: "").trim().lowercase(Locale.US)
                     if (sameGroup && aKey.isNotEmpty() && aKey == bKey && a.dto.kind == b.dto.kind) {
                         val dupMsg = "Appears twice on same day at different times"
-                        initial[i] = a.copy(needsReview = true, reviewTier = if (a.reviewTier == "red") "red" else "amber", reviewReason = listOfNotNull(a.reviewReason, dupMsg).distinct().joinToString("; "))
-                        initial[j] = b.copy(needsReview = true, reviewTier = if (b.reviewTier == "red") "red" else "amber", reviewReason = listOfNotNull(b.reviewReason, dupMsg).distinct().joinToString("; "))
+                        val dupMsgBn = "একই দিনে দুবার আছে — মিলিয়ে নিন"
+                        initial[i] = a.copy(
+                            needsReview = true,
+                            reviewTier = if (a.reviewTier == "red") "red" else "amber",
+                            flags = a.flags + ValidationFlag("DUPLICATE_SAME_DAY", "amber", dupMsg, dupMsgBn),
+                            reviewReason = listOfNotNull(a.reviewReason, dupMsg).distinct().joinToString("; ")
+                        )
+                        initial[j] = b.copy(
+                            needsReview = true,
+                            reviewTier = if (b.reviewTier == "red") "red" else "amber",
+                            flags = b.flags + ValidationFlag("DUPLICATE_SAME_DAY", "amber", dupMsg, dupMsgBn),
+                            reviewReason = listOfNotNull(b.reviewReason, dupMsg).distinct().joinToString("; ")
+                        )
                     }
                 }
             }
@@ -697,7 +922,7 @@ object RoutineValidator {
             flaggedCount = flaggedCount,
             blockingCount = blockingCount,
             isPhotoUnclear = isUnclear,
-            hasIssuesRequiringVerification = flaggedCount > 0 || isExamOrSeatPlan || initial.size >= 15 || hasLowConfidence,
+            hasIssuesRequiringVerification = flaggedCount > 0 || isExamOrSeatPlan || hasLowConfidence,
             workingDaysDetected = workingDaysDetected,
             warnings = warnings.distinct(),
             availableSections = sections

@@ -1,50 +1,64 @@
 # Privacy Policy — ClassBell (ক্লাসবেল)
 
-**Last updated:** 2026-12-09  
-**Contact:** `<your-email@example.com>`
+**Last updated:** 2026-12-10  
+**Standalone static page:** `/privacy` (`public/privacy/index.html`)
 
 ---
 
 ## English
 
-### 1. Summary
-ClassBell is a 100% free, ad-free academic timetable reminder app with **no user accounts and no login**. Your routines, classes, exams, ringtone preferences, and skipped dates are stored locally on your device (`Room` SQLite on Android; browser `localStorage` in the web preview).
+### 1. Routine data stays on your device
+Your routines, class schedules, exam dates, skipped dates, reminder settings, offline scan queue, and optional personal Gemini API key are stored only on your device (browser `localStorage` and `IndexedDB` on Web; `Room`, `DataStore`, and `Android Keystore` on Android).
 
-### 2. What happens when you scan a routine image
-- **Manual / Offline import:** If you enter classes manually, import a classmate's QR code / `.json` link, or restore a backup, **no data leaves your device**.
-- **Cloud AI scan (opt-in when you tap Scan / Analyze):** The timetable image(s) you select are resized on-device and sent over HTTPS through our Cloudflare Worker proxy (or your local server) to the **Google Gemini API (Unpaid / Free Tier)** solely to extract structured schedule entries.
-- **Google Gemini Unpaid Services Terms disclosure:** Because ClassBell uses the free-tier Gemini API to stay 100% free, under the *Google Gemini API Additional Terms of Service for Unpaid Services*, Google may use submitted inputs and generated outputs to provide, maintain, and improve Google products and services, and human reviewers may inspect content disconnected from any Google account. **Do not include sensitive personal information** (such as phone numbers, home addresses, NID numbers, or private IDs) in routine photos.
-- **Proxy image handling:** The Cloudflare Worker does not log images, extracted course titles, or keys. A short-lived SHA-256 hash cache (`7 days` TTL) of identical uploaded requests may be stored in Cloudflare KV/D1 strictly to avoid duplicate Gemini calls and protect free-tier quota.
+No account or sign-in is required to use ClassBell. Manual entry, CR file/link/QR import, saved schedules, reminders, and JSON backups all work locally without an account.
 
-### 3. Anonymous usage counters & telemetry
-- There are **no advertising SDKs, crash trackers, or user-identifying analytics**.
-- The Cloudflare Worker stores **aggregate daily counters only** (total analyses, success count, failures, Call-1/Call-2 counts, flagged rate, `MAX_TOKENS` rate, `429` rate, per-model failures) inside Cloudflare D1/KV. These counters contain zero images, zero routine text, and zero user identifiers.
+### 2. When and where images are sent
+Images and PDFs never leave your device unless you actively tap scan.
+- **Default shared scan:** Selected image(s) are sent over HTTPS to our Cloudflare Worker proxy, which forwards them to the Google Gemini API solely to parse the timetable.
+- **Optional personal API key (BYOK):** If you save your own Gemini API key in Settings, images are sent directly from your device to the Google Gemini API and bypass our Cloudflare Worker. Your personal API key is never sent to our Worker.
 
-### 4. Device permissions (Android)
-- **Notifications (`POST_NOTIFICATIONS`)**: Show class & exam alerts.
-- **Exact Alarms (`USE_EXACT_ALARM` / `SCHEDULE_EXACT_ALARM`)**: Ring alarms on time in Doze mode.
-- **Full-Screen Intent (`USE_FULL_SCREEN_INTENT`)**: Display the class alarm screen while locked.
-- **Ignore Battery Optimizations**: Optional user-granted exemption so OEM task killers do not silence morning alarms.
+### 3. Extracted routine text cache (up to 60 days)
+To avoid repeat AI calls for the same timetable, our proxy caches only the validated extracted routine JSON text (never images) for up to **60 days**, keyed by an image SHA-256 fingerprint and prompt/schema version (`rc:{version}:{hash}`). Your device also keeps a local JSON-only cache so re-scanning the same image makes zero network calls.
 
-### 5. Deleting your data
-- **Android:** Open **Settings → Delete all my data**, or uninstall ClassBell / clear app storage in Android Settings.
-- **Web Preview:** Open **Settings → Delete all my data**, or clear site data in your browser.
+### 4. Google Gemini API data usage terms
+[DEVELOPER: verify the current Gemini API Additional Terms regarding how Google may use data sent through unpaid/free-tier services, then write this section accordingly.]
+
+### 5. Aggregate usage statistics stored in Cloudflare D1
+Our Cloudflare Worker stores only aggregate daily counters in the D1 `daily_stats` table with three columns: `date`, `metric`, and `count`. No images, student names/roll numbers, or routine content are stored in D1 statistics.
+
+The exact metrics recorded in `daily_stats` are:
+- `analyses` — total analysis requests
+- `success` — completed extractions
+- `failures` — failed extractions
+- `call1` and `call2` — first-pass extraction and second-pass verification calls
+- `flagged` — extractions containing flagged/low-confidence entries
+- `max_tokens` — responses hitting the output token limit
+- `rate_429` — rate-limit or daily-cap rejections
+- `model_fail:<modelId>` — failure count per Gemini model ID
+
+### 6. How to delete all your data
+Go to **Settings → Privacy Policy & Data Controls → Delete all data** (on Android: **Settings → Delete all my data**) to permanently delete all routines, entries, skipped dates, settings, offline queue items, local cache, and any optional personal Gemini API key on this device.
 
 ---
 
 ## বাংলা (Bangla)
 
-### ১. সংক্ষিপ্ত বিবরণ
-ক্লাসবেল (ClassBell) একটি সম্পূর্ণ ফ্রি এবং বিজ্ঞাপনবিহীন অ্যাপ। এতে **কোনো অ্যাকাউন্ট বা লগইন লাগে না**। আপনার রুটিন, ক্লাস, পরীক্ষা ও অ্যালার্ম সেটিংস আপনার ডিভাইসেই সংরক্ষিত থাকে।
+### ১. রুটিন ডেটা শুধু আপনার ডিভাইসে থাকে
+আপনার সব রুটিন, ক্লাস তালিকা, পরীক্ষার তারিখ, বাদ দেওয়া তারিখ, অ্যালার্ম সেটিংস, অফলাইন স্ক্যান কিউ এবং ঐচ্ছিক নিজের Gemini API key শুধুমাত্র আপনার ডিভাইসেই সংরক্ষিত থাকে (ওয়েব অ্যাপে ব্রাউজারের `localStorage` ও `IndexedDB`-তে, এবং Android অ্যাপে `Room`, `DataStore` ও `Android Keystore`-এ)। ব্যবহারের জন্য কোনো অ্যাকাউন্ট বা লগইন বাধ্যতামূলক নয়।
 
-### ২. রুটিনের ছবি স্ক্যান করলে কী হয়
-- **অফলাইন / ম্যানুয়াল ব্যবহার:** ম্যানুয়ালি ক্লাস যোগ করলে বা সহপাঠীর QR / `.json` লিংক ইম্পোর্ট করলে কোনো তথ্য ইন্টারনেটে যায় না।
-- **ক্লাউড AI স্ক্যান:** আপনি যখন **Analyze / Scan** চাপেন, কেবল রুটিনের টেবিল পড়ার জন্য ছবিটি HTTPS প্রক্সির মাধ্যমে **Google Gemini API (ফ্রি টিয়ার)**-এ পাঠানো হয়।
-- **Google Gemini ফ্রি-টিয়ার শর্ত:** অ্যাপটি ১০০% ফ্রি রাখতে Gemini-এর Unpaid/Free টিয়ার ব্যবহার করা হয়েছে। Google-এর শর্তানুযায়ী, ফ্রি টিয়ারে পাঠানো ইনপুট/আউটপুট Google পণ্যের মানোন্নয়নে ব্যবহার করতে পারে এবং অ্যাকাউন্ট থেকে বিচ্ছিন্ন অবস্থায় মানব রিভিউয়ার তা পর্যালোচনা করতে পারেন। তাই ছবিতে **ব্যক্তিগত বা গোপন তথ্য রাখবেন না**।
-- **প্রক্সি লগিং:** আমাদের Cloudflare Worker-এ কোনো ছবি, ক্লাসের নাম বা ব্যক্তিগত তথ্য লগ করা হয় না; কেবল ডুপ্লিকেট কোটা বাঁচাতে সাময়িক SHA-256 ক্যাশ এবং দৈনিক মোট সংখ্যার (অ্যানোনিমাস) হিসাব রাখা হয়।
+### ২. ছবি কখন এবং কোথায় পাঠানো হয়
+আপনি স্ক্যান শুরু না করা পর্যন্ত কোনো ছবি বা PDF আপনার ডিভাইসের বাইরে যায় না।
+- **সাধারণ স্ক্যান:** ছবি আমাদের Cloudflare Worker প্রক্সিতে যায়, যা কেবল রুটিনের টেবিল পড়ার জন্য সেটিকে Google Gemini API-তে ফরোয়ার্ড করে।
+- **নিজের API key (ঐচ্ছিক):** আপনি Settings-এ নিজের Gemini API key সেট করলে ছবি সরাসরি আপনার ডিভাইস থেকে Google Gemini API-তে যায় এবং আমাদের Worker-এ যায় না।
 
-### ৩. আপনার সব ডেটা মুছে ফেলা
-- **অ্যান্ড্রয়েড বা ওয়েব অ্যাপ:** **Settings → Delete all my data (সব ডেটা মুছে ফেলুন)** চাপুন অথবা অ্যাপটি আনইনস্টল করুন।
+### ৩. এক্সট্র্যাক্ট করা রুটিন টেক্সট ক্যাশ (সর্বোচ্চ ৬০ দিন)
+একই ছবি বারবার AI দিয়ে স্ক্যান হওয়া এড়াতে কেবল যাচাইকৃত এক্সট্র্যাক্ট করা রুটিন JSON টেক্সট (কখনোই ছবি নয়) সর্বোচ্চ **৬০ দিন** পর্যন্ত ক্যাশ করা হয়, ছবির SHA-256 ফিঙ্গারপ্রিন্ট কী (`rc:{version}:{hash}`) দিয়ে।
 
-### ৪. যোগাযোগ
-গোপনীয়তা সংক্রান্ত যেকোনো প্রশ্নে যোগাযোগ করুন: `<your-email@example.com>`
+### ৪. Google Gemini API ডেটা ব্যবহারের শর্তাবলী
+[DEVELOPER: verify the current Gemini API Additional Terms regarding how Google may use data sent through unpaid/free-tier services, then write this section accordingly.]
+
+### ৫. Cloudflare D1-এ সংরক্ষিত ব্যবহারের পরিসংখ্যান
+আমাদের Cloudflare Worker-এর D1 ডাটাবেজের `daily_stats` টেবিলে কেবল দৈনিক মোট সংখ্যা (`date`, `metric`, `count`) রাখা হয়: `analyses`, `success`, `failures`, `call1`, `call2`, `flagged`, `max_tokens`, `rate_429`, এবং `model_fail:<modelId>`। এতে কোনো ছবি বা রুটিনের বিষয়বস্তু সংরক্ষণ করা হয় না।
+
+### ৬. সব ডেটা যেভাবে মুছবেন
+**Settings → Privacy Policy & Data Controls → Delete all data** (Android-এ **Settings → সব ডেটা মুছে ফেলুন**) থেকে এই ডিভাইসের সব ডেটা স্থায়ীভাবে মুছে ফেলতে পারবেন।

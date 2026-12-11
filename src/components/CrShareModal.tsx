@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { Check, Copy, Download, QrCode, Share2, Upload, X } from "lucide-react";
 import type { AppLanguage, ClassEntry, Routine } from "../types/classbell";
@@ -7,6 +7,7 @@ import {
   decodeCrRoutineInput,
   encodeCrRoutineJson,
   encodeCrShareUrl,
+  MAX_CR_INPUT_CHARS,
 } from "../utils/routineEngine";
 
 interface CrShareModalProps {
@@ -31,6 +32,15 @@ export const CrShareModal: React.FC<CrShareModalProps> = ({
   const [importText, setImportText] = useState("");
   const [importError, setImportError] = useState<string | null>(null);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
 
   const shareUrl = routine ? encodeCrShareUrl(routine, entries) : "";
   const compactJson = routine ? encodeCrRoutineJson(routine, entries) : "";
@@ -64,7 +74,13 @@ export const CrShareModal: React.FC<CrShareModalProps> = ({
         `ClassBell Routine (${routine?.title}):\n${shareUrl}`
       );
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 2000);
     } catch {
       setCopied(false);
     }
@@ -99,6 +115,14 @@ export const CrShareModal: React.FC<CrShareModalProps> = ({
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (file.size > MAX_CR_INPUT_CHARS) {
+      setImportError(
+        language === "bn"
+          ? "ফাইলটি অনেক বড় (সর্বোচ্চ ১২৮ KB অনুমোদিত)।"
+          : "That file is too large (maximum 128 KB allowed)."
+      );
+      return;
+    }
     try {
       const content = await file.text();
       const decoded = decodeCrRoutineInput(content);

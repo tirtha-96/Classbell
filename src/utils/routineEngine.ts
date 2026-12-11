@@ -1,4 +1,14 @@
-import type { ClassEntry, DayCode, Routine, UserSettings } from "../types/classbell";
+import type { ClassEntry, DayCode, Routine, UserSettings, WeekStartDay } from "../types/classbell";
+import { normalizeBanglaDigits } from "./i18n";
+
+const VALID_DAY_CODES = new Set<DayCode>(["SAT", "SUN", "MON", "TUE", "WED", "THU", "FRI"]);
+const VALID_ENTRY_KINDS = new Set(["class", "lab", "exam"] as const);
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const UNSAFE_OBJECT_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+export const MAX_CR_INPUT_CHARS = 128 * 1024;
+export const MAX_CR_DECODED_BYTES = 256 * 1024;
+export const MAX_CR_ENTRIES = 300;
 
 export function jsDayToDayCode(jsDay: number): DayCode {
   // JS: 0=Sun .. 6=Sat
@@ -14,6 +24,114 @@ export function jsDayToDayCode(jsDay: number): DayCode {
   return map[jsDay] ?? "SUN";
 }
 
+export function resolveEffectiveTimeZone(timeZoneSetting?: string | null): string {
+  const detected =
+    typeof Intl !== "undefined"
+      ? Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Dhaka"
+      : "Asia/Dhaka";
+  const candidate = !timeZoneSetting || timeZoneSetting === "auto" ? detected : timeZoneSetting;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: candidate }).format(new Date(0));
+    return candidate;
+  } catch {
+    return detected;
+  }
+}
+
+export interface ZonedDateParts {
+  year: number;
+  month: number;
+  day: number;
+  hour: number;
+  minute: number;
+  second: number;
+  dateIso: string;
+  dayCode: DayCode;
+}
+
+export function getDatePartsInTimeZone(date: Date, timeZoneSetting?: string | null): ZonedDateParts {
+  const timeZone = resolveEffectiveTimeZone(timeZoneSetting);
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(date);
+    const getNum = (type: Intl.DateTimeFormatPartTypes, fallback: number) => {
+      const raw = parts.find((p) => p.type === type)?.value;
+      const num = raw !== undefined ? Number(raw) : NaN;
+      return Number.isFinite(num) ? num : fallback;
+    };
+    const year = getNum("year", date.getFullYear());
+    const month = getNum("month", date.getMonth() + 1);
+    const day = getNum("day", date.getDate());
+    const rawHour = getNum("hour", date.getHours());
+    const hour = rawHour === 24 ? 0 : rawHour;
+    const minute = getNum("minute", date.getMinutes());
+    const second = getNum("second", date.getSeconds());
+    const dateIso = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    const dayCode = jsDayToDayCode(new Date(Date.UTC(year, month - 1, day)).getUTCDay());
+    return { year, month, day, hour, minute, second, dateIso, dayCode };
+  } catch {
+    const year = date.getFullYear();
+    const month = date.getMonth() + 1;
+    const day = date.getDate();
+    const dateIso = `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    return {
+      year,
+      month,
+      day,
+      hour: date.getHours(),
+      minute: date.getMinutes(),
+      second: date.getSeconds(),
+      dateIso,
+      dayCode: jsDayToDayCode(date.getDay()),
+    };
+  }
+}
+
+export function getDateIsoInTimeZone(date: Date, timeZoneSetting?: string | null): string {
+  return getDatePartsInTimeZone(date, timeZoneSetting).dateIso;
+}
+
+export function zonedDateTimeToEpochMs(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZoneSetting?: string | null
+): number {
+  const timeZone = resolveEffectiveTimeZone(timeZoneSetting);
+  try {
+    const targetUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+    const offsetAt = (epochMs: number): number => {
+      const zp = getDatePartsInTimeZone(new Date(epochMs), timeZone);
+      const zonedAsUtc = Date.UTC(zp.year, zp.month - 1, zp.day, zp.hour, zp.minute, zp.second, 0);
+      return zonedAsUtc - epochMs;
+    };
+    const firstGuess = targetUtcMs - offsetAt(targetUtcMs);
+    return targetUtcMs - offsetAt(firstGuess);
+  } catch {
+    return new Date(year, month - 1, day, hour, minute, 0, 0).getTime();
+  }
+}
+
+export function normalizeWeekParity(
+  parity?: "odd" | "even" | "A" | "B" | string | null
+): "A" | "B" | null {
+  if (!parity) return null;
+  const norm = parity.trim().toLowerCase();
+  if (norm === "a" || norm === "odd") return "A";
+  if (norm === "b" || norm === "even") return "B";
+  return null;
+}
+
 export interface RoutineFilterSelection {
   selectedSections: string[];
   selectedGroups?: string[];
@@ -25,9 +143,11 @@ export interface RoutineFilterSelection {
 
 export function rollMatchesRange(rollInput?: string | null, rangeText?: string | null): boolean {
   if (!rollInput || !rollInput.trim() || !rangeText || !rangeText.trim()) return true;
-  const rollNum = Number(rollInput.replace(/[^0-9]/g, ""));
+  const normalizedRoll = normalizeBanglaDigits(rollInput);
+  const normalizedRange = normalizeBanglaDigits(rangeText);
+  const rollNum = Number(normalizedRoll.replace(/[^0-9]/g, ""));
   if (!Number.isFinite(rollNum) || rollNum <= 0) return true;
-  const matches = rangeText.match(/\d+/g);
+  const matches = normalizedRange.match(/\d+/g);
   if (!matches || matches.length === 0) return true;
   if (matches.length >= 2) {
     const low = Number(matches[0]);
@@ -81,24 +201,57 @@ export function matchesSectionAndGroup(
   return true;
 }
 
+function parseIsoDateUtcMs(dateIso: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateIso.trim());
+  if (!m) return null;
+  const y = Number(m[1]);
+  const mo = Number(m[2]);
+  const d = Number(m[3]);
+  const utc = Date.UTC(y, mo - 1, d);
+  const check = new Date(utc);
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() + 1 !== mo || check.getUTCDate() !== d) {
+    return null;
+  }
+  return utc;
+}
+
+export function defaultWeekStartForInstitution(institutionType?: string | null): WeekStartDay {
+  return institutionType?.trim().toLowerCase() === "university" ? "SUN" : "SAT";
+}
+
+export function resolveEffectiveWeekStartDay(
+  settings: Pick<UserSettings, "weekStartDay" | "weekStartDayExplicit">,
+  routines?: Array<Pick<Routine, "isActive" | "institutionType">>
+): WeekStartDay {
+  if (settings.weekStartDayExplicit && (settings.weekStartDay === "SAT" || settings.weekStartDay === "SUN")) {
+    return settings.weekStartDay;
+  }
+  const activeInstitution = routines?.find((r) => r.isActive && r.institutionType)?.institutionType;
+  if (activeInstitution) {
+    return defaultWeekStartForInstitution(activeInstitution);
+  }
+  return settings.weekStartDay === "SUN" ? "SUN" : "SAT";
+}
+
 export function getWeekParityForDate(
   dateIso: string,
-  weekAStartIso?: string | null
+  weekAStartIso?: string | null,
+  weekStartDay: WeekStartDay = "SAT"
 ): "A" | "B" | null {
   if (!weekAStartIso) return null;
-  const anchor = new Date(`${weekAStartIso}T00:00:00`);
-  const target = new Date(`${dateIso}T00:00:00`);
-  if (Number.isNaN(anchor.getTime()) || Number.isNaN(target.getTime())) return null;
-  // Align both to Sunday-based week start (Bangladesh week starts Sunday/Saturday)
-  const alignSunday = (d: Date) => {
-    const c = new Date(d);
-    c.setDate(c.getDate() - c.getDay());
-    c.setHours(0, 0, 0, 0);
-    return c;
+  const anchorMs = parseIsoDateUtcMs(weekAStartIso);
+  const targetMs = parseIsoDateUtcMs(dateIso);
+  if (anchorMs === null || targetMs === null) return null;
+  // Pure UTC calendar math aligned to configured week start (Saturday=6 or Sunday=0; DST-immune)
+  const startJsDay = weekStartDay === "SUN" ? 0 : 6;
+  const alignWeekStartUtcMs = (ms: number) => {
+    const d = new Date(ms);
+    const daysSinceStart = (d.getUTCDay() - startJsDay + 7) % 7;
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - daysSinceStart);
   };
-  const aSun = alignSunday(anchor);
-  const tSun = alignSunday(target);
-  const weeksDiff = Math.round((tSun.getTime() - aSun.getTime()) / (7 * 24 * 60 * 60 * 1000));
+  const aStart = alignWeekStartUtcMs(anchorMs);
+  const tStart = alignWeekStartUtcMs(targetMs);
+  const weeksDiff = Math.round((tStart - aStart) / (7 * 24 * 60 * 60 * 1000));
   return Math.abs(weeksDiff) % 2 === 0 ? "A" : "B";
 }
 
@@ -121,15 +274,33 @@ export function getNextClassOccurrence(
   skippedKeys: Set<string>,
   settings: UserSettings,
   now = new Date()
-): { entry: ClassEntry; routine: Routine; startDate: Date; leadMinutes: number } | null {
+): {
+  entry: ClassEntry;
+  routine: Routine;
+  startDate: Date;
+  occurrenceDateIso: string;
+  leadMinutes: number;
+} | null {
   const activeRoutineMap = new Map(routines.filter((r) => r.isActive).map((r) => [r.id, r]));
-  const candidates: Array<{ entry: ClassEntry; routine: Routine; startDate: Date; leadMinutes: number }> = [];
+  const candidates: Array<{
+    entry: ClassEntry;
+    routine: Routine;
+    startDate: Date;
+    occurrenceDateIso: string;
+    leadMinutes: number;
+  }> = [];
   const seenOccurrenceKeys = new Set<string>();
+  const timeZone = resolveEffectiveTimeZone(settings.timeZone);
+  const nowParts = getDatePartsInTimeZone(now, timeZone);
+
+  const effectiveWeekStartDay = resolveEffectiveWeekStartDay(settings, routines);
 
   for (let offset = 0; offset < 14; offset++) {
-    const d = new Date(now);
-    d.setDate(now.getDate() + offset);
-    const dateIso = d.toISOString().slice(0, 10);
+    const cal = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + offset));
+    const cy = cal.getUTCFullYear();
+    const cm = cal.getUTCMonth() + 1;
+    const cd = cal.getUTCDate();
+    const dateIso = `${String(cy).padStart(4, "0")}-${String(cm).padStart(2, "0")}-${String(cd).padStart(2, "0")}`;
 
     if (settings.vacationModeEnabled) {
       if (!settings.vacationUntilDate || dateIso <= settings.vacationUntilDate) {
@@ -137,8 +308,12 @@ export function getNextClassOccurrence(
       }
     }
 
-    const dayCode = jsDayToDayCode(d.getDay());
-    const currentParity = getWeekParityForDate(dateIso, settings.biweeklyWeekAStartDate);
+    const dayCode = jsDayToDayCode(cal.getUTCDay());
+    const currentParity = getWeekParityForDate(
+      dateIso,
+      settings.biweeklyWeekAStartDate,
+      effectiveWeekStartDay
+    );
 
     for (const rawEntry of entries) {
       if (!rawEntry.enabled || rawEntry.timeMissing || rawEntry.isBlocking) continue;
@@ -162,7 +337,7 @@ export function getNextClassOccurrence(
 
       if (!matches) continue;
       if (rawEntry.isBiweekly && currentParity) {
-        const expected = rawEntry.weekParity ?? "A";
+        const expected = normalizeWeekParity(rawEntry.weekParity) ?? "A";
         if (expected !== currentParity) continue;
       }
       if (skippedKeys.has(`${rawEntry.id}|${dateIso}`)) continue;
@@ -172,14 +347,21 @@ export function getNextClassOccurrence(
       if (seenOccurrenceKeys.has(dedupeKey)) continue;
       seenOccurrenceKeys.add(dedupeKey);
 
-      const start = new Date(d);
-      start.setHours(Math.floor(entry.startMinutes / 60), entry.startMinutes % 60, 0, 0);
+      const startHour = Math.floor(entry.startMinutes / 60);
+      const startMin = entry.startMinutes % 60;
+      const startMs = zonedDateTimeToEpochMs(cy, cm, cd, startHour, startMin, timeZone);
 
-      if (start.getTime() > now.getTime()) {
+      if (startMs > now.getTime()) {
         const leadMinutes =
           entry.leadMinutesOverride ??
           (entry.kind === "exam" ? settings.examLeadTimeMinutes : settings.leadTimeMinutes);
-        candidates.push({ entry, routine, startDate: start, leadMinutes });
+        candidates.push({
+          entry,
+          routine,
+          startDate: new Date(startMs),
+          occurrenceDateIso: dateIso,
+          leadMinutes,
+        });
       }
     }
   }
@@ -216,17 +398,30 @@ export function exportFullBackupJson(
 }
 
 export function parseFullBackupJson(raw: string): FullBackupPackage {
-  const parsed = JSON.parse(raw) as Partial<FullBackupPackage>;
-  if (!parsed || !Array.isArray(parsed.routines) || !Array.isArray(parsed.entries)) {
+  if (typeof raw !== "string" || raw.length > 2 * 1024 * 1024) {
     throw new Error("INVALID_BACKUP_FILE");
+  }
+  const parsed = JSON.parse(raw) as Partial<FullBackupPackage>;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || !Array.isArray(parsed.routines) || !Array.isArray(parsed.entries)) {
+    throw new Error("INVALID_BACKUP_FILE");
+  }
+  const safeSettings: Record<string, unknown> = {};
+  if (parsed.settings && typeof parsed.settings === "object" && !Array.isArray(parsed.settings)) {
+    for (const [k, v] of Object.entries(parsed.settings as unknown as Record<string, unknown>)) {
+      if (!UNSAFE_OBJECT_KEYS.has(k)) {
+        safeSettings[k] = v;
+      }
+    }
   }
   return {
     schemaVersion: 1,
-    exportedAt: typeof parsed.exportedAt === "number" ? parsed.exportedAt : Date.now(),
+    exportedAt: typeof parsed.exportedAt === "number" && Number.isFinite(parsed.exportedAt) ? parsed.exportedAt : Date.now(),
     routines: parsed.routines,
     entries: parsed.entries,
-    skippedKeys: Array.isArray(parsed.skippedKeys) ? parsed.skippedKeys : [],
-    settings: (parsed.settings ?? {}) as UserSettings,
+    skippedKeys: Array.isArray(parsed.skippedKeys)
+      ? parsed.skippedKeys.filter((k): k is string => typeof k === "string")
+      : [],
+    settings: safeSettings as unknown as UserSettings,
   };
 }
 
@@ -277,7 +472,15 @@ export async function preprocessImageFile(
   file: File,
   maxLongSide = 3072,
   quality = 0.85
-): Promise<{ mimeType: string; base64: string; dataUrl: string; hash: string }> {
+): Promise<{
+  mimeType: string;
+  base64: string;
+  dataUrl: string;
+  hash: string;
+  isSmallImage?: boolean;
+  width?: number;
+  height?: number;
+}> {
   const isPdf =
     file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
 
@@ -289,15 +492,13 @@ export async function preprocessImageFile(
     const hash = Array.from(new Uint8Array(hashBuffer))
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
-    return { mimeType: "application/pdf", base64, dataUrl, hash };
+    return { mimeType: "application/pdf", base64, dataUrl, hash, isSmallImage: false };
   }
 
   const loaded = await loadDrawableImage(file);
   try {
     const longSide = Math.max(loaded.width, loaded.height);
-    if (longSide < 800) {
-      throw new Error(`IMAGE_TOO_SMALL:${loaded.width}x${loaded.height}`);
-    }
+    const isSmallImage = longSide < 800;
     const scale = longSide > maxLongSide ? maxLongSide / longSide : 1;
     let w = Math.max(1, Math.round(loaded.width * scale));
     let h = Math.max(1, Math.round(loaded.height * scale));
@@ -332,7 +533,15 @@ export async function preprocessImageFile(
       .map((b) => b.toString(16).padStart(2, "0"))
       .join("");
 
-    return { mimeType: "image/jpeg", base64, dataUrl, hash };
+    return {
+      mimeType: "image/jpeg",
+      base64,
+      dataUrl,
+      hash,
+      isSmallImage,
+      width: loaded.width,
+      height: loaded.height,
+    };
   } finally {
     loaded.cleanup();
   }
@@ -415,64 +624,170 @@ export function encodeCrShareUrl(routine: Routine, entries: ClassEntry[]): strin
   return `${origin}/#routine=${base64url}`;
 }
 
+function sanitizeShortString(value: unknown, maxLen = 120): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  return trimmed.slice(0, maxLen);
+}
+
+function sanitizeAvailableGroups(raw: unknown): Record<string, string[]> | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const result: Record<string, string[]> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (UNSAFE_OBJECT_KEYS.has(k) || !k.trim() || count >= 32) continue;
+    if (!Array.isArray(v)) continue;
+    const cleaned = v
+      .map((item) => sanitizeShortString(item, 48))
+      .filter((item): item is string => Boolean(item))
+      .slice(0, 32);
+    if (cleaned.length > 0) {
+      result[k.trim().slice(0, 48)] = cleaned;
+      count++;
+    }
+  }
+  return Object.keys(result).length > 0 ? result : undefined;
+}
+
 export function decodeCrRoutineInput(raw: string): { routine: Routine; entries: ClassEntry[] } {
-  let jsonStr = raw.trim();
+  if (typeof raw !== "string") {
+    throw new Error("Invalid routine payload");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > MAX_CR_INPUT_CHARS) {
+    throw new Error("CR routine input is empty or exceeds the maximum safe size");
+  }
+
+  let jsonStr = trimmed;
   if (jsonStr.includes("#routine=") || jsonStr.includes("data=")) {
     const token = jsonStr.includes("#routine=")
-      ? jsonStr.split("#routine=")[1].split("&")[0]
-      : jsonStr.split("data=")[1].split("&")[0];
+      ? jsonStr.split("#routine=")[1].split("&")[0].split("#")[0].trim()
+      : jsonStr.split("data=")[1].split("&")[0].split("#")[0].trim();
+    if (!token || token.length > MAX_CR_INPUT_CHARS || !/^[A-Za-z0-9+/_=-]+$/.test(token)) {
+      throw new Error("Invalid routine share link");
+    }
     const b64 = token.replace(/-/g, "+").replace(/_/g, "/");
     const pad = b64.length % 4 === 0 ? "" : "=".repeat(4 - (b64.length % 4));
     const binary = atob(b64 + pad);
+    if (binary.length > MAX_CR_DECODED_BYTES) {
+      throw new Error("CR routine link payload is too large");
+    }
     const bytes = Uint8Array.from(binary, (ch) => ch.charCodeAt(0));
-    jsonStr = new TextDecoder().decode(bytes);
+    jsonStr = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   }
 
-  const parsed = JSON.parse(jsonStr) as CrSharePayload;
-  if (!parsed || !Array.isArray(parsed.entries) || !parsed.title) {
+  if (jsonStr.length > MAX_CR_DECODED_BYTES) {
+    throw new Error("CR routine JSON exceeds maximum safe size");
+  }
+
+  const parsed: unknown = JSON.parse(jsonStr);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error("Invalid routine payload");
   }
+  const obj = parsed as Partial<CrSharePayload>;
+  const safeTitle = sanitizeShortString(obj.title, 160);
+  if (!safeTitle || !Array.isArray(obj.entries) || obj.entries.length > MAX_CR_ENTRIES) {
+    throw new Error("Invalid routine payload");
+  }
+
   const routineId = `cr-${Date.now().toString(36)}`;
+  const entries: ClassEntry[] = obj.entries.map((rawEntry, idx) => {
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      throw new Error("Invalid routine entry");
+    }
+    const e = rawEntry as Partial<CrSharePayload["entries"][number]>;
+    const subjectName = sanitizeShortString(e.n, 160);
+    if (!subjectName) {
+      throw new Error("Invalid routine entry subject");
+    }
+    const startMinutes = typeof e.st === "number" ? Math.round(e.st) : NaN;
+    const endMinutes = typeof e.en === "number" ? Math.round(e.en) : NaN;
+    if (
+      !Number.isFinite(startMinutes) ||
+      !Number.isFinite(endMinutes) ||
+      startMinutes < 0 ||
+      startMinutes >= 1440 ||
+      endMinutes < 0 ||
+      endMinutes > 1440
+    ) {
+      throw new Error("Invalid routine entry time range");
+    }
+    const kind =
+      typeof e.k === "string" && VALID_ENTRY_KINDS.has(e.k as "class" | "lab" | "exam")
+        ? (e.k as "class" | "lab" | "exam")
+        : "class";
+    const dayOfWeek =
+      typeof e.d === "string" && VALID_DAY_CODES.has(e.d as DayCode) ? (e.d as DayCode) : null;
+    const date =
+      typeof e.dt === "string" && ISO_DATE_RE.test(e.dt.trim()) ? e.dt.trim() : null;
+    const colorSeed =
+      typeof e.cs === "number" && Number.isFinite(e.cs) && e.cs >= 0
+        ? Math.floor(e.cs) % 6
+        : idx % 6;
+    const alts = Array.isArray(e.alts)
+      ? e.alts
+          .map((a) => sanitizeShortString(a, 120))
+          .filter((a): a is string => Boolean(a))
+          .slice(0, 12)
+      : undefined;
+
+    return {
+      id: `${routineId}-${idx}`,
+      routineId,
+      kind,
+      subjectName,
+      subjectCode: sanitizeShortString(e.c, 48),
+      teacher: sanitizeShortString(e.t, 120),
+      room: sanitizeShortString(e.r, 64),
+      building: sanitizeShortString(e.b, 80),
+      section: sanitizeShortString(e.s, 48),
+      groupTag: sanitizeShortString(e.g, 48),
+      isAmbiguous: Boolean(e.a),
+      creditHours:
+        typeof e.cr === "number" && Number.isFinite(e.cr) && e.cr > 0 && e.cr <= 30 ? e.cr : null,
+      isBiweekly: Boolean(e.bw),
+      hasAlternative: Boolean(e.ha),
+      alternativeLabel: sanitizeShortString(e.al, 80),
+      alternatives: alts && alts.length > 0 ? alts : undefined,
+      dayOfWeek,
+      date,
+      startMinutes,
+      endMinutes,
+      colorSeed,
+      enabled: true,
+      needsReview: false,
+      confidence: 1,
+    };
+  });
+
   const sectionsDetected = [
-    ...new Set(parsed.entries.map((e) => e.s).filter((s): s is string => Boolean(s))),
+    ...new Set(entries.map((e) => e.section).filter((s): s is string => Boolean(s))),
   ];
+  const parsedSections = Array.isArray(obj.sections)
+    ? obj.sections
+        .map((s) => sanitizeShortString(s, 48))
+        .filter((s): s is string => Boolean(s))
+        .slice(0, 24)
+    : [];
+  const parsedGroups = Array.isArray(obj.groups)
+    ? obj.groups
+        .map((g) => sanitizeShortString(g, 48))
+        .filter((g): g is string => Boolean(g))
+        .slice(0, 24)
+    : [];
+
   const routine: Routine = {
     id: routineId,
-    title: parsed.title,
-    type: parsed.type === "exam" ? "exam" : "weekly",
+    title: safeTitle,
+    type: obj.type === "exam" ? "exam" : "weekly",
     createdAt: Date.now(),
-    selectedSections: parsed.sections?.length ? parsed.sections : sectionsDetected.slice(0, 1),
+    selectedSections: parsedSections.length > 0 ? parsedSections : sectionsDetected.slice(0, 1),
     sectionsDetected,
-    availableGroups: parsed.availableGroups,
-    selectedGroups: parsed.groups ?? [],
+    availableGroups: sanitizeAvailableGroups(obj.availableGroups),
+    selectedGroups: parsedGroups,
     isActive: true,
   };
-  const entries: ClassEntry[] = parsed.entries.map((e, idx) => ({
-    id: `${routineId}-${idx}`,
-    routineId,
-    kind: e.k || "class",
-    subjectName: e.n,
-    subjectCode: e.c ?? null,
-    teacher: e.t ?? null,
-    room: e.r ?? null,
-    building: e.b ?? null,
-    section: e.s ?? null,
-    groupTag: e.g ?? null,
-    isAmbiguous: Boolean(e.a),
-    creditHours: typeof e.cr === "number" ? e.cr : null,
-    isBiweekly: Boolean(e.bw),
-    hasAlternative: Boolean(e.ha),
-    alternativeLabel: e.al ?? null,
-    alternatives: Array.isArray(e.alts) ? e.alts : undefined,
-    dayOfWeek: e.d ?? null,
-    date: e.dt ?? null,
-    startMinutes: e.st,
-    endMinutes: e.en,
-    colorSeed: e.cs ?? idx % 6,
-    enabled: true,
-    needsReview: false,
-    confidence: 1,
-  }));
   return { routine, entries };
 }
 

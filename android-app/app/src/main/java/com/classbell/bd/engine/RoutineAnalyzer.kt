@@ -14,8 +14,8 @@ import java.security.MessageDigest
 object AnalysisModelConfig {
     // Ordered free-tier multimodal model fallback list (matches shared/routine-config.ts)
     val MODEL_FALLBACK_ORDER = listOf(
-        "gemini-4-hydrogen",
-        "gemini-3.1-flash-lite"
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite"
     )
     const val COOLDOWN_SECONDS = 60L
     const val MAX_IMAGES = 4
@@ -92,6 +92,7 @@ data class ExtractedEntryDto(
     val dayOfWeek: String? = null,
     val daysOfWeek: List<String> = emptyList(),
     val date: String? = null,
+    val rawDateText: String? = null,
     val startTime: String? = null,
     val endTime: String? = null,
     val timeMissing: Boolean = false,
@@ -108,6 +109,8 @@ data class ExtractedEntryDto(
     val groupLabel: String? = null,
     val rollRange: String? = null,
     val seatInfo: String? = null,
+    val notes: String? = null,
+    val isDittoNormalized: Boolean = false,
     val isAmbiguous: Boolean = false,
     val creditHours: Double? = null,
     val isBiweekly: Boolean = false,
@@ -134,6 +137,7 @@ data class ExtractedRoutineDto(
     val perspective: String? = null,
     val title: String? = null,
     val institutionHint: String? = null,
+    val ramadanDateRange: String? = null,
     val workingDaysDetected: List<String> = emptyList(),
     val weekendDaysDetected: List<String> = emptyList(),
     val sectionsDetected: List<String> = emptyList(),
@@ -167,6 +171,8 @@ sealed class AnalysisOutcome {
     ) : AnalysisOutcome()
 
     data class OfflineBanglaNotice(val message: String) : AnalysisOutcome()
+
+    data class SmallImageWarning(val widthPx: Int, val heightPx: Int) : AnalysisOutcome()
 }
 
 enum class RoutineTypeHint { AUTO, WEEKLY, EXAM }
@@ -176,19 +182,61 @@ interface RoutineAnalyzer {
         context: Context,
         imageUris: List<Uri>,
         typeHint: RoutineTypeHint,
-        defaultDurationMinutes: Int
+        defaultDurationMinutes: Int,
+        allowSmallImages: Boolean = false
     ): AnalysisOutcome
 }
 
 data class PreprocessedImage(
     val bytes: ByteArray,
     val mimeType: String = "image/jpeg",
-    val sha256: String
+    val sha256: String,
+    val widthPx: Int = 0,
+    val heightPx: Int = 0,
+    val isSmall: Boolean = false
 )
 
-class ImageTooSmallException(message: String) : IllegalArgumentException(message)
+data class SmallImageInfo(
+    val widthPx: Int,
+    val heightPx: Int
+)
 
 object ImagePreprocessor {
+    /**
+     * Fast capture-time resolution check using BitmapFactory inJustDecodeBounds so the UI can
+     * confirm small images before scanning or queueing offline work.
+     */
+    fun findSmallImage(context: Context, uris: List<Uri>): SmallImageInfo? {
+        for (uri in uris.take(AnalysisModelConfig.MAX_IMAGES)) {
+            val mime = context.contentResolver.getType(uri)?.lowercase()
+            if (mime == "application/pdf") continue
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    BitmapFactory.decodeStream(stream, null, bounds)
+                }
+            }
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                val orientation = runCatching {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        ExifInterface(stream).getAttributeInt(
+                            ExifInterface.TAG_ORIENTATION,
+                            ExifInterface.ORIENTATION_NORMAL
+                        )
+                    }
+                }.getOrNull() ?: ExifInterface.ORIENTATION_NORMAL
+                val rotated90 = orientation == ExifInterface.ORIENTATION_ROTATE_90 ||
+                    orientation == ExifInterface.ORIENTATION_ROTATE_270
+                val widthPx = if (rotated90) bounds.outHeight else bounds.outWidth
+                val heightPx = if (rotated90) bounds.outWidth else bounds.outHeight
+                if (maxOf(widthPx, heightPx) < AnalysisModelConfig.MIN_IMAGE_LONG_SIDE_PX) {
+                    return SmallImageInfo(widthPx = widthPx, heightPx = heightPx)
+                }
+            }
+        }
+        return null
+    }
+
     fun preprocess(
         context: Context,
         uri: Uri,
@@ -216,14 +264,10 @@ object ImagePreprocessor {
             ?: error("Invalid bitmap data")
 
         val rotated = rotateBitmapIfNeeded(original, orientation)
-        val longSide = maxOf(rotated.width, rotated.height)
-        if (longSide < AnalysisModelConfig.MIN_IMAGE_LONG_SIDE_PX) {
-            if (rotated != original) rotated.recycle()
-            original.recycle()
-            throw ImageTooSmallException(
-                "This image is too small (${rotated.width}x${rotated.height}px). Please upload a clearer photo or full-size screenshot (at least 800px wide)."
-            )
-        }
+        val widthPx = rotated.width
+        val heightPx = rotated.height
+        val longSide = maxOf(widthPx, heightPx)
+        val isSmall = longSide < AnalysisModelConfig.MIN_IMAGE_LONG_SIDE_PX
 
         var current = downscaleIfNeeded(rotated, maxLongSide)
         var finalBytes = encodeJpeg(current, jpegQuality)
@@ -246,7 +290,13 @@ object ImagePreprocessor {
 
         val digest = MessageDigest.getInstance("SHA-256").digest(finalBytes)
         val hashHex = digest.joinToString("") { "%02x".format(it) }
-        return PreprocessedImage(bytes = finalBytes, sha256 = hashHex)
+        return PreprocessedImage(
+            bytes = finalBytes,
+            sha256 = hashHex,
+            widthPx = widthPx,
+            heightPx = heightPx,
+            isSmall = isSmall
+        )
     }
 
     private fun encodeJpeg(bitmap: Bitmap, quality: Int): ByteArray {

@@ -1,4 +1,10 @@
+import type { ValidationFlag } from "../../shared/routineValidator";
+import type { ScanUserHints } from "../../shared/bd-knowledge";
+
+export type { ValidationFlag, ScanUserHints };
+
 export type DayCode = "SAT" | "SUN" | "MON" | "TUE" | "WED" | "THU" | "FRI";
+export type WeekStartDay = "SAT" | "SUN";
 export type RoutineType = "weekly" | "exam";
 export type EntryKind = "class" | "lab" | "exam";
 export type ReminderMode = "notification" | "notification_alarm";
@@ -45,6 +51,7 @@ export interface Routine {
   selectedShifts?: string[];
   selectedStreams?: string[];
   rollNumber?: string | null;
+  institutionType?: string | null;
   colorTagHex?: string;
   isActive: boolean;
   keptPhotoDataUrl?: string | null;
@@ -99,6 +106,10 @@ export interface ClassEntry {
   alarmOverride?: boolean | null;
   needsReview: boolean;
   reviewReason?: string | null;
+  flags?: ValidationFlag[];
+  rawDateText?: string | null;
+  notes?: string | null;
+  isDittoNormalized?: boolean;
   confidence: number;
   sourceText?: string | null;
 }
@@ -121,6 +132,8 @@ export interface UserSettings {
   examRingtoneId: string;
   selectedAlarmCourseKeys: string[];
   biweeklyWeekAStartDate: string | null;
+  weekStartDay?: WeekStartDay;
+  weekStartDayExplicit?: boolean;
   clockAppFirstClassEnabled: boolean;
   snoozeMinutes: number;
   vacationModeEnabled: boolean;
@@ -164,6 +177,8 @@ export interface PendingReviewState {
   entries: ClassEntry[];
   photoUrls: string[];
   isPhotoUnclear: boolean;
+  ramadanDateRange?: string | null;
+  scanHints?: ScanUserHints | null;
   modelUsed?: string;
   usedFallbackNotice?: string;
 }

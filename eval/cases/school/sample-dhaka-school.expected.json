@@ -1,0 +1,44 @@
+{
+  "schemaVersion": 1,
+  "caseId": "school/sample-dhaka-school",
+  "institutionType": "school",
+  "documentType": "weekly_class_routine",
+  "routineTypeHint": "weekly",
+  "scanHints": {
+    "institutionType": "school",
+    "classOrSemester": "Class 10",
+    "section": "A",
+    "group": "Science",
+    "shift": "Morning"
+  },
+  "entries": [
+    {
+      "kind": "class",
+      "dayOfWeek": "SUN",
+      "date": null,
+      "startTime": "07:30",
+      "endTime": "08:15",
+      "subjectName": "Bangla 1st Paper",
+      "subjectCode": "101",
+      "room": "201",
+      "section": "A",
+      "groupTag": null,
+      "shift": "Morning",
+      "stream": "Science"
+    },
+    {
+      "kind": "class",
+      "dayOfWeek": "SUN",
+      "date": null,
+      "startTime": "08:15",
+      "endTime": "09:00",
+      "subjectName": "Physics",
+      "subjectCode": "136",
+      "room": "201",
+      "section": "A",
+      "groupTag": null,
+      "shift": "Morning",
+      "stream": "Science"
+    }
+  ]
+}

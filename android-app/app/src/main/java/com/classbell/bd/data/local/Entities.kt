@@ -110,5 +110,6 @@ data class PendingOfflineJobEntity(
     val typeHint: String,
     val createdAt: Long,
     val status: String = "QUEUED",
-    val errorNote: String? = null
+    val errorNote: String? = null,
+    val smallImageConfirmed: Boolean = false
 )

@@ -81,7 +81,8 @@ data class BackupSettingsDto(
     val classRingtoneUri: String = "builtin:morning_bell",
     val examRingtoneUri: String = "builtin:exam_alert_tone",
     val selectedAlarmCourseKeysCsv: String = "",
-    val biweeklyWeekAStartDateIso: String? = null
+    val biweeklyWeekAStartDateIso: String? = null,
+    val weekStartDay: String = "SAT"
 )
 
 @Serializable
@@ -166,7 +167,8 @@ object BackupManager {
                 classRingtoneUri = s.classRingtoneUri,
                 examRingtoneUri = s.examRingtoneUri,
                 selectedAlarmCourseKeysCsv = s.selectedAlarmCourseKeysCsv,
-                biweeklyWeekAStartDateIso = s.biweeklyWeekAStartDateIso
+                biweeklyWeekAStartDateIso = s.biweeklyWeekAStartDateIso,
+                weekStartDay = s.weekStartDay
             )
         )
         return json.encodeToString(snapshot)
@@ -248,7 +250,8 @@ object BackupManager {
                 classRingtoneUri = bs.classRingtoneUri,
                 examRingtoneUri = bs.examRingtoneUri,
                 selectedAlarmCourseKeysCsv = bs.selectedAlarmCourseKeysCsv,
-                biweeklyWeekAStartDateIso = bs.biweeklyWeekAStartDateIso
+                biweeklyWeekAStartDateIso = bs.biweeklyWeekAStartDateIso,
+                weekStartDay = if (bs.weekStartDay.equals("SUN", ignoreCase = true)) "SUN" else "SAT"
             )
         }
         routineEntities.size

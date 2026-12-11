@@ -77,11 +77,20 @@ object AlarmScheduler {
                 }
                 if (!matchesDate) return@filter false
                 if (entry.isBiweekly && weekAnchor != null) {
-                    val anchorWeekStart = weekAnchor.with(TemporalAdjusters.previousOrSame(DayOfWeek.SUNDAY))
-                    val targetWeekStart = date.with(TemporalAdjusters.previousOrSame(DayOfWeek.SUNDAY))
+                    val startDow = if (settings.weekStartDay.equals("SUN", ignoreCase = true)) {
+                        DayOfWeek.SUNDAY
+                    } else {
+                        DayOfWeek.SATURDAY
+                    }
+                    val anchorWeekStart = weekAnchor.with(TemporalAdjusters.previousOrSame(startDow))
+                    val targetWeekStart = date.with(TemporalAdjusters.previousOrSame(startDow))
                     val weeksDiff = ChronoUnit.WEEKS.between(anchorWeekStart, targetWeekStart)
                     val currentParity = if (abs(weeksDiff) % 2L == 0L) "A" else "B"
-                    val expectedParity = entry.weekParity?.uppercase()?.takeIf { it == "A" || it == "B" } ?: "A"
+                    val expectedParity = when (entry.weekParity?.trim()?.uppercase()) {
+                        "A", "ODD" -> "A"
+                        "B", "EVEN" -> "B"
+                        else -> "A"
+                    }
                     if (currentParity != expectedParity) return@filter false
                 }
                 true

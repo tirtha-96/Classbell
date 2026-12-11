@@ -1,8 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { BellRing, ChevronDown, ChevronUp, Clock, DoorOpen, Lock, Volume2, X } from "lucide-react";
 import type { AppLanguage, ClassEntry, LockScreenPrivacy } from "../types/classbell";
 import { formatDigits, formatRange, SUBJECT_ACCENTS } from "../utils/i18n";
-import { alarmTonePlayer } from "../utils/routineEngine";
+import { alarmTonePlayer, getDateIsoInTimeZone } from "../utils/routineEngine";
 
 interface PopupNotificationProps {
   entry: ClassEntry;
@@ -11,6 +11,7 @@ interface PopupNotificationProps {
   banglaDigits: boolean;
   snoozeMinutes: number;
   lockScreenPrivacy?: LockScreenPrivacy;
+  timeZone?: string;
   onSnooze: () => void;
   onSkipToday: () => void;
   onOpenApp: () => void;
@@ -24,6 +25,7 @@ export const HeadsUpNotificationCard: React.FC<PopupNotificationProps> = ({
   banglaDigits,
   snoozeMinutes,
   lockScreenPrivacy = "show_all",
+  timeZone,
   onSnooze,
   onSkipToday,
   onOpenApp,
@@ -42,7 +44,7 @@ export const HeadsUpNotificationCard: React.FC<PopupNotificationProps> = ({
 
   const accent = SUBJECT_ACCENTS[entry.colorSeed % SUBJECT_ACCENTS.length];
   const isExam = entry.kind === "exam";
-  const todayIso = new Date().toISOString().slice(0, 10);
+  const todayIso = getDateIsoInTimeZone(new Date(), timeZone);
   const effectiveRoom =
     entry.todayOverrideDate === todayIso && entry.todayOverrideRoom
       ? entry.todayOverrideRoom
@@ -187,7 +189,7 @@ export const HeadsUpNotificationCard: React.FC<PopupNotificationProps> = ({
               >
                 {language === "bn"
                   ? `স্নুজ ${formatDigits(snoozeMinutes, banglaDigits)} মি.`
-                  : `Snooze ${snoozeMinutes}m`}
+                  : `Snooze ${formatDigits(snoozeMinutes, banglaDigits)}m`}
               </button>
               <button
                 type="button"
@@ -241,29 +243,32 @@ export const FullScreenClassAlert: React.FC<FullScreenAlertProps> = ({
   onSkipToday,
 }) => {
   const [secondsLeft, setSecondsLeft] = useState(autoStopSeconds);
+  const onDismissRef = useRef(onDismiss);
+  onDismissRef.current = onDismiss;
   const isExam = entry.kind === "exam";
 
   useEffect(() => {
+    setSecondsLeft(autoStopSeconds);
     alarmTonePlayer.start({
       toneId: ringtoneId,
       volume: Math.max(0.1, Math.min(1, volumePercent / 100)),
       gradual: gradualVolume,
     });
     const interval = window.setInterval(() => {
-      setSecondsLeft((prev) => {
-        if (prev <= 1) {
-          alarmTonePlayer.stop();
-          onDismiss();
-          return 0;
-        }
-        return prev - 1;
-      });
+      setSecondsLeft((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
     return () => {
       window.clearInterval(interval);
       alarmTonePlayer.stop();
     };
-  }, [onDismiss, ringtoneId, volumePercent, gradualVolume]);
+  }, [entry.id, autoStopSeconds, ringtoneId, volumePercent, gradualVolume]);
+
+  useEffect(() => {
+    if (secondsLeft === 0) {
+      alarmTonePlayer.stop();
+      onDismissRef.current();
+    }
+  }, [secondsLeft]);
 
   const roomText = entry.room ? formatDigits(entry.room, banglaDigits) : null;
   const timeText = formatRange(entry.startMinutes, entry.endMinutes, language, banglaDigits);
@@ -282,7 +287,7 @@ export const FullScreenClassAlert: React.FC<FullScreenAlertProps> = ({
         <span className="tabular-nums">
           {language === "bn"
             ? `${formatDigits(secondsLeft, banglaDigits)} সে. পর বন্ধ হবে`
-            : `Auto-stop in ${secondsLeft}s`}
+            : `Auto-stop in ${formatDigits(secondsLeft, banglaDigits)}s`}
         </span>
       </div>
 
@@ -357,7 +362,7 @@ export const FullScreenClassAlert: React.FC<FullScreenAlertProps> = ({
           >
             {language === "bn"
               ? `স্নুজ (${formatDigits(snoozeMinutes, banglaDigits)} মি.)`
-              : `Snooze (${snoozeMinutes} min)`}
+              : `Snooze (${formatDigits(snoozeMinutes, banglaDigits)} min)`}
           </button>
           <button
             type="button"

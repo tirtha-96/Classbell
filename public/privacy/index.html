@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ClassBell (ক্লাসবেল) — Privacy Policy</title>
+    <meta
+      name="description"
+      content="Privacy Policy for ClassBell (ক্লাসবেল): local-only routine storage, AI scan image handling, 60-day text-only caching, aggregate D1 metrics, and full data deletion."
+    />
+    <meta name="theme-color" content="#1D4ED8" />
+    <link rel="icon" type="image/svg+xml" href="/icon.svg" />
+    <style>
+      :root {
+        --bg: #f8fafc;
+        --card: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #475569;
+        --primary: #1d4ed8;
+        --primary-soft: #eff6ff;
+        --placeholder-bg: #fffbeb;
+        --placeholder-border: #fcd34d;
+        --placeholder-text: #78350f;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        font-family: "Plus Jakarta Sans", "Hind Siliguri", system-ui, -apple-system, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.65;
+      }
+      .wrap {
+        max-width: 780px;
+        margin: 0 auto;
+        padding: 32px 16px 64px;
+      }
+      .topbar {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        margin-bottom: 24px;
+      }
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        text-decoration: none;
+        color: var(--text);
+        font-weight: 800;
+        font-size: 18px;
+      }
+      .brand img {
+        width: 36px;
+        height: 36px;
+        border-radius: 10px;
+      }
+      .lang-toggle {
+        display: inline-flex;
+        gap: 6px;
+      }
+      .lang-btn {
+        border: 1px solid var(--border);
+        background: var(--card);
+        color: var(--text);
+        border-radius: 10px;
+        padding: 8px 14px;
+        font-weight: 700;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      .lang-btn.active {
+        background: var(--primary);
+        border-color: var(--primary);
+        color: #ffffff;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 20px;
+        padding: 24px;
+        margin-bottom: 16px;
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 26px;
+        line-height: 1.25;
+      }
+      h2 {
+        margin: 0 0 10px;
+        font-size: 17px;
+        color: var(--text);
+      }
+      p {
+        margin: 0 0 10px;
+        font-size: 14px;
+        color: var(--muted);
+      }
+      p:last-child {
+        margin-bottom: 0;
+      }
+      ul {
+        margin: 8px 0 0;
+        padding-left: 20px;
+        font-size: 14px;
+        color: var(--muted);
+      }
+      li {
+        margin-bottom: 6px;
+      }
+      code {
+        background: #f1f5f9;
+        color: #0f172a;
+        padding: 1px 6px;
+        border-radius: 6px;
+        font-size: 13px;
+      }
+      .placeholder {
+        background: var(--placeholder-bg);
+        border: 1px dashed var(--placeholder-border);
+        color: var(--placeholder-text);
+        border-radius: 14px;
+        padding: 14px 16px;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      .footer-link {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: 8px;
+        color: var(--primary);
+        font-weight: 700;
+        font-size: 14px;
+        text-decoration: none;
+      }
+      [hidden] {
+        display: none !important;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <header class="topbar">
+        <a href="/" class="brand">
+          <img src="/icon.svg" alt="ClassBell" />
+          <span>ClassBell · ক্লাসবেল</span>
+        </a>
+        <div class="lang-toggle" role="group" aria-label="Language">
+          <button type="button" id="btn-en" class="lang-btn active">English</button>
+          <button type="button" id="btn-bn" class="lang-btn">বাংলা</button>
+        </div>
+      </header>
+
+      <!-- ENGLISH -->
+      <article id="policy-en">
+        <section class="card">
+          <h1>Privacy Policy</h1>
+          <p>
+            What ClassBell actually stores and transmits, based directly on the application and Cloudflare Worker code.
+          </p>
+        </section>
+
+        <section class="card">
+          <h2>1. Routine data stays on your device</h2>
+          <p>
+            Your routines, class schedules, skipped dates, reminder settings, offline scan queue, and optional personal Gemini API key are stored only on your device (browser <code>localStorage</code> and <code>IndexedDB</code> on Web; Room database, DataStore, and Android Keystore on Android).
+          </p>
+          <p>
+            No account is required to use ClassBell. Manual entry, CR file/link/QR import, saved schedules, reminders, and JSON backups all work locally without signing in.
+          </p>
+        </section>
+
+        <section class="card">
+          <h2>2. When and where images are sent</h2>
+          <p>Images and PDFs never leave your device unless you actively tap scan.</p>
+          <p>
+            With the default shared free scan, the selected image is sent to our Cloudflare Worker proxy, which forwards it to the Google Gemini API solely to parse the timetable.
+          </p>
+          <p>
+            If you configure your own optional Gemini API key in Settings, images are sent directly from your device to the Google Gemini API and never pass through our Cloudflare Worker. Your personal API key is never sent to our Worker.
+          </p>
+        </section>
+
+        <section class="card">
+          <h2>3. Extracted routine text cache (up to 60 days)</h2>
+          <p>
+            To avoid repeat AI calls when classmates upload the same timetable, our proxy caches only the validated extracted routine JSON text (never images) for up to 60 days.
+          </p>
+          <p>
+            Cached results are keyed by an image SHA-256 fingerprint and prompt/schema version (<code>rc:{version}:{hash}</code>). Your device also keeps a local JSON-only cache so re-scanning the same image makes zero network calls.
+          </p>
+        </section>
+
+        <section class="card">
+          <h2>4. Google Gemini API data usage terms</h2>
+          <div class="placeholder">
+            [DEVELOPER: verify the current Gemini API Additional Terms regarding how Google may use data sent through unpaid/free-tier services, then write this section accordingly.]
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>5. Aggregate usage statistics stored in Cloudflare D1</h2>
+          <p>
+            Our Cloudflare Worker stores only aggregate daily counters in the D1 <code>daily_stats</code> table with three columns: <code>date</code> (YYYY-MM-DD), <code>metric</code> (text), and <code>count</code> (integer). No images, no student names/roll numbers, and no routine content are stored in D1 statistics.
+          </p>
+          <p>The exact metrics recorded in <code>daily_stats</code> are:</p>
+          <ul>
+            <li><code>analyses</code> — total analysis requests</li>
+            <li><code>success</code> — completed extractions</li>
+            <li><code>failures</code> — failed extractions</li>
+            <li><code>call1</code> and <code>call2</code> — first-pass extraction and second-pass verification call counts</li>
+            <li><code>flagged</code> — extractions containing flagged/low-confidence entries</li>
+            <li><code>max_tokens</code> — responses hitting the output token limit</li>
+            <li><code>rate_429</code> — rate-limit or daily-cap rejections</li>
+            <li><code>model_fail:&lt;modelId&gt;</code> — failure count per Gemini model ID</li>
+          </ul>
+        </section>
+
+        <section class="card">
+          <h2>6. How to delete all your data</h2>
+          <p>
+            Go to <strong>Settings &rarr; Privacy Policy &amp; Data Controls &rarr; Delete all data</strong> (on Android: <strong>Settings &rarr; Delete all my data</strong>) at any time.
+          </p>
+          <p>
+            This permanently clears all saved routines, class entries, skipped dates, settings, offline scan queue, local scan cache, AI pause state, and any optional personal Gemini API key stored on this device.
+          </p>
+        </section>
+
+        <a href="/" class="footer-link">&larr; Open ClassBell Web App</a>
+      </article>
+
+      <!-- BANGLA -->
+      <article id="policy-bn" hidden>
+        <section class="card">
+          <h1>গোপনীয়তা নীতি (Privacy Policy)</h1>
+          <p>
+            ClassBell (ক্লাসবেল) কীভাবে আপনার ডেটা সংরক্ষণ ও প্রক্রিয়া করে — কোড অনুযায়ী বাস্তব তথ্য।
+          </p>
+        </section>
+
+        <section class="card">
+          <h2>১. রুটিন ডেটা শুধু আপনার ডিভাইসে থাকে</h2>
+          <p>
+            আপনার সব রুটিন, ক্লাস তালিকা, বাদ দেওয়া তারিখ, অ্যালার্ম সেটিংস, অফলাইন স্ক্যান কিউ এবং ঐচ্ছিক নিজের Gemini API key শুধুমাত্র আপনার ডিভাইসেই সংরক্ষিত থাকে (ওয়েব অ্যাপে ব্রাউজারের <code>localStorage</code> ও <code>IndexedDB</code>-তে, এবং Android অ্যাপে Room ডাটাবেজ, DataStore ও Android Keystore-এ)।
+          </p>
+          <p>
+            অ্যাপটি ব্যবহার করতে কোনো অ্যাকাউন্ট বা সাইন-ইন বাধ্যতামূলক নয়। রুটিন ম্যানুয়ালি যোগ করা, CR ফাইল/লিংক/QR ইমপোর্ট, অ্যালার্ম ও ব্যাকআপ সবই অ্যাকাউন্ট ছাড়া অফলাইনে কাজ করে।
+          </p>
+        </section>
+
+        <section class="card">
+          <h2>২. ছবি কখন এবং কোথায় পাঠানো হয়</h2>
+          <p>আপনি স্ক্যান শুরু না করা পর্যন্ত কোনো ছবি বা PDF আপনার ডিভাইসের বাইরে যায় না।</p>
+          <p>
+            সাধারণ ফ্রি স্ক্যান ব্যবহার করলে ছবিটি আমাদের Cloudflare Worker প্রক্সিতে পাঠানো হয়, যা কেবল রুটিনের টেবিল পড়ার জন্য সেটিকে Google Gemini API-তে ফরোয়ার্ড করে।
+          </p>
+          <p>
+            আপনি যদি Settings থেকে আপনার নিজের Gemini API key সেট করেন, তাহলে ছবিটি আমাদের Cloudflare Worker-এ না গিয়ে সরাসরি আপনার ডিভাইস থেকে Google Gemini API-তে পাঠানো হয়। আপনার নিজের API key কখনোই আমাদের সার্ভারে পাঠানো হয় না।
+          </p>
+        </section>
+
+        <section class="card">
+          <h2>৩. এক্সট্র্যাক্ট করা রুটিন টেক্সট ক্যাশ (সর্বোচ্চ ৬০ দিন)</h2>
+          <p>
+            একই রুটিন বারবার AI দিয়ে স্ক্যান হওয়া এড়াতে, সফলভাবে যাচাই হওয়া এক্সট্র্যাক্ট করা রুটিন JSON টেক্সট সর্বোচ্চ ৬০ দিন পর্যন্ত ক্যাশ করা হয়।
+          </p>
+          <p>
+            এই ক্যাশটি ছবির SHA-256 ফিঙ্গারপ্রিন্ট এবং প্রম্পট/স্কিমা ভার্সন কী (<code>rc:{version}:{hash}</code>) দিয়ে সংরক্ষিত থাকে। মূল ছবি কখনোই ক্যাশে বা সার্ভারে সংরক্ষণ করা হয় না।
+          </p>
+        </section>
+
+        <section class="card">
+          <h2>৪. Google Gemini API ডেটা ব্যবহারের শর্তাবলী</h2>
+          <div class="placeholder">
+            [DEVELOPER: verify the current Gemini API Additional Terms regarding how Google may use data sent through unpaid/free-tier services, then write this section accordingly.]
+          </div>
+        </section>
+
+        <section class="card">
+          <h2>৫. Cloudflare D1-এ সংরক্ষিত ব্যবহারের পরিসংখ্যান</h2>
+          <p>
+            আমাদের Cloudflare Worker-এর D1 ডাটাবেজের <code>daily_stats</code> টেবিলে শুধুমাত্র দৈনিক সামগ্রিক সংখ্যা রাখা হয় (কলাম: <code>date</code>, <code>metric</code>, <code>count</code>)। এতে কোনো ছবি, শিক্ষার্থীর নাম/রোল বা রুটিনের বিষয়বস্তু সংরক্ষণ করা হয় না।
+          </p>
+          <p>সংরক্ষিত মেট্রিকগুলো হলো:</p>
+          <ul>
+            <li><code>analyses</code> — মোট স্ক্যান অনুরোধের সংখ্যা</li>
+            <li><code>success</code> — সফলভাবে সম্পন্ন স্ক্যানের সংখ্যা</li>
+            <li><code>failures</code> — ব্যর্থ স্ক্যানের সংখ্যা</li>
+            <li><code>call1</code> এবং <code>call2</code> — প্রথম ধাপ ও দ্বিতীয় ধাপের যাচাই কলের সংখ্যা</li>
+            <li><code>flagged</code> — রিভিউ প্রয়োজন এমন ফলাফলের সংখ্যা</li>
+            <li><code>max_tokens</code> — আউটপুট লিমিটে পৌঁছানো কলের সংখ্যা</li>
+            <li><code>rate_429</code> — রেট-লিমিট বা দৈনিক সীমা পূর্ণ হওয়ার সংখ্যা</li>
+            <li><code>model_fail:&lt;modelId&gt;</code> — নির্দিষ্ট মডেল অনুযায়ী ব্যর্থতার সংখ্যা</li>
+          </ul>
+        </section>
+
+        <section class="card">
+          <h2>৬. কীভাবে আপনার সব ডেটা মুছবেন</h2>
+          <p>
+            আপনি যেকোনো সময় <strong>Settings &rarr; Privacy Policy &amp; Data Controls &rarr; Delete all data</strong> (অথবা Android-এ <strong>Settings &rarr; সব ডেটা মুছে ফেলুন</strong>) থেকে এই ডিভাইসের সব ডেটা স্থায়ীভাবে মুছে ফেলতে পারেন।
+          </p>
+          <p>
+            এতে আপনার সব রুটিন, ক্লাস এন্ট্রি, বাদ দেওয়া তারিখ, সেটিংস, অফলাইন স্ক্যান কিউ, লোকাল ক্যাশ এবং সেভ করা নিজের API key মুছে যাবে।
+          </p>
+        </section>
+
+        <a href="/" class="footer-link">&larr; ClassBell ওয়েব অ্যাপ খুলুন</a>
+      </article>
+    </main>
+
+    <script>
+      (function () {
+        var btnEn = document.getElementById("btn-en");
+        var btnBn = document.getElementById("btn-bn");
+        var enEl = document.getElementById("policy-en");
+        var bnEl = document.getElementById("policy-bn");
+
+        function setLang(lang) {
+          var isBn = lang === "bn";
+          enEl.hidden = isBn;
+          bnEl.hidden = !isBn;
+          btnEn.classList.toggle("active", !isBn);
+          btnBn.classList.toggle("active", isBn);
+          document.documentElement.lang = isBn ? "bn" : "en";
+        }
+
+        btnEn.addEventListener("click", function () { setLang("en"); });
+        btnBn.addEventListener("click", function () { setLang("bn"); });
+
+        var params = new URLSearchParams(window.location.search);
+        if (params.get("lang") === "bn") {
+          setLang("bn");
+        }
+      })();
+    </script>
+  </body>
+</html>

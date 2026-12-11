@@ -6,6 +6,7 @@ compatibility_date = "2025-11-01"
 ALLOWED_ORIGIN = "http://localhost:3000"
 DISABLE_AI = "false"
 GLOBAL_DAILY_CAP = "800"
+CALL2_MAX_CAP_PERCENT = "70"
 
 # Configure secrets per environment via Wrangler CLI (never commit secrets here):
 #   npx wrangler secret put GEMINI_API_KEY --env staging
@@ -21,6 +22,7 @@ name = "classbell-proxy-staging"
 ALLOWED_ORIGIN = "https://staging.classbell.pages.dev,http://localhost:3000"
 DISABLE_AI = "false"
 GLOBAL_DAILY_CAP = "400"
+CALL2_MAX_CAP_PERCENT = "70"
 
 # Replace <YOUR_STAGING_KV_ID> and <YOUR_STAGING_D1_ID> after running:
 #   npx wrangler kv namespace create CLASSBELL_CACHE --env staging
@@ -42,6 +44,7 @@ name = "classbell-proxy"
 ALLOWED_ORIGIN = "https://classbell.pages.dev"
 DISABLE_AI = "false"
 GLOBAL_DAILY_CAP = "1200"
+CALL2_MAX_CAP_PERCENT = "70"
 
 # Replace <YOUR_PROD_KV_ID> and <YOUR_PROD_D1_ID> after running:
 #   npx wrangler kv namespace create CLASSBELL_CACHE --env production

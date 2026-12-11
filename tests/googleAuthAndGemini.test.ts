@@ -1,9 +1,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   __resetGoogleAuthForTests,
+  __setGoogleOAuthClientIdForTests,
   ensureValidAccessToken,
   getGoogleAuthSession,
   GOOGLE_OAUTH_SCOPES,
+  isGoogleOAuthConfigured,
   signInWithGoogle,
   signOutGoogle,
 } from "../src/services/googleAuth";
@@ -23,7 +25,15 @@ describe("Google OAuth Client (Option A Public Sign-In Scopes)", () => {
     vi.restoreAllMocks();
   });
 
+  it("reports unconfigured and rejects Google sign-in cleanly when VITE_GOOGLE_OAUTH_CLIENT_ID is unset", async () => {
+    expect(isGoogleOAuthConfigured()).toBe(false);
+    await expect(signInWithGoogle()).rejects.toThrow("GOOGLE_OAUTH_CLIENT_ID_MISSING");
+  });
+
   it("requests only non-sensitive openid/email/profile scopes and keeps session strictly in memory", async () => {
+    __setGoogleOAuthClientIdForTests("test-client-id.apps.googleusercontent.com");
+    expect(isGoogleOAuthConfigured()).toBe(true);
+
     const initTokenClientMock = vi.fn(
       (config: {
         client_id: string;
@@ -89,6 +99,7 @@ describe("Google OAuth Client (Option A Public Sign-In Scopes)", () => {
   });
 
   it("refreshes an expired token cleanly when ensureValidAccessToken is called", async () => {
+    __setGoogleOAuthClientIdForTests("test-client-id.apps.googleusercontent.com");
     let callCount = 0;
     const initTokenClientMock = vi.fn(
       (config: {

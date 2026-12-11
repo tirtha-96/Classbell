@@ -23,4 +23,9 @@ signing.properties
 tests/real-world/
 public/ClassBell.apk
 public/downloads/*.apk
-
+eval/cases/**/*.png
+eval/cases/**/*.jpg
+eval/cases/**/*.jpeg
+eval/cases/**/*.webp
+eval/cases/**/*.pdf
+eval/.cache/

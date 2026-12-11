@@ -370,6 +370,40 @@ fun AlarmAndRingtoneSettingsCard(
                 )
             }
 
+            // Week starts on (Saturday / Sunday) for bi-weekly parity
+            Row(
+                Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(if (bn) "সপ্তাহ শুরু" else "Week starts on")
+                    Text(
+                        if (settings.weekStartDay.equals("SUN", ignoreCase = true)) {
+                            if (bn) "রবিবার (বিশ্ববিদ্যালয়)" else "Sunday (University)"
+                        } else {
+                            if (bn) "শনিবার (স্কুল/কলেজ/মাদ্রাসা)" else "Saturday (School/College)"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        val next = if (settings.weekStartDay.equals("SUN", ignoreCase = true)) "SAT" else "SUN"
+                        onUpdateSettings { it.copy(weekStartDay = next) }
+                    }
+                ) {
+                    Text(
+                        if (settings.weekStartDay.equals("SUN", ignoreCase = true)) {
+                            if (bn) "শনিবার করুন" else "Use Saturday"
+                        } else {
+                            if (bn) "রবিবার করুন" else "Use Sunday"
+                        }
+                    )
+                }
+            }
+
             // Biweekly Week A start date quick setter
             Row(
                 Modifier.fillMaxWidth(),

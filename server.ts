@@ -19,6 +19,21 @@ import {
   validateExtractedRoutine,
   type RawExtractedRoutine,
 } from "./shared/routineValidator.ts";
+import { ERROR_CODES, type ClassBellErrorCode } from "./shared/errorCodes.ts";
+import {
+  buildRoutineCacheKey,
+  computeHintsHash,
+  computeSpecCacheVersion,
+  hashOrderedFileHashes,
+  sha256HexFromString,
+} from "./shared/cacheKey.ts";
+import {
+  BD_CORE_KNOWLEDGE,
+  BD_TYPE_MODULES,
+  composeExtractionPrompt,
+  normalizeScanHints,
+  type ScanUserHints,
+} from "./shared/bd-knowledge/index.ts";
 
 dotenv.config();
 
@@ -98,11 +113,63 @@ function safeParseRoutineJson(rawText: string): RawExtractedRoutine {
   }
 }
 
-async function verifyConfiguredModels(ai: GoogleGenAI | null) {
+function isPlausibleGeminiKey(raw?: string): boolean {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return false;
+  const upper = trimmed.toUpperCase();
+  if (
+    upper === "MY_GEMINI_API_KEY" ||
+    upper === "YOUR_GEMINI_API_KEY" ||
+    upper.startsWith("REPLACE_WITH") ||
+    upper.includes("PLACEHOLDER")
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isGeminiAuthError(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes("401") ||
+    lower.includes("403") ||
+    lower.includes("api key not valid") ||
+    lower.includes("api_key_invalid") ||
+    lower.includes("unauthenticated") ||
+    lower.includes("permission_denied")
+  );
+}
+
+function isGeminiResourceExhaustedError(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes("resource_exhausted") ||
+    (lower.includes("429") && (lower.includes("quota") || lower.includes("daily")))
+  );
+}
+
+function getConfiguredModels(): {
+  call1: string;
+  call2: string;
+  fallbackOrder: string[];
+} {
+  const call1 = process.env.GEMINI_MODEL_CALL1?.trim() || MODEL_CONFIG.roles.call1;
+  const call2 = process.env.GEMINI_MODEL_CALL2?.trim() || MODEL_CONFIG.roles.call2;
+  const fallbackOrder = Array.from(new Set([call1, call2, ...MODEL_CONFIG.fallbackOrder]));
+  return { call1, call2, fallbackOrder };
+}
+
+async function verifyConfiguredModels(
+  ai: GoogleGenAI | null,
+  onInvalidKey?: () => void
+): Promise<void> {
   if (!ai) {
-    console.warn("[ClassBell Startup] GEMINI_API_KEY is not set; online extraction disabled.");
+    console.warn(
+      "[ClassBell Startup] GEMINI_API_KEY is not configured; online routine scanning is disabled."
+    );
     return;
   }
+  const { fallbackOrder } = getConfiguredModels();
   try {
     const pager = await ai.models.list();
     const availableIds = new Set<string>();
@@ -112,21 +179,33 @@ async function verifyConfiguredModels(ai: GoogleGenAI | null) {
       }
     }
     if (availableIds.size === 0) {
-      console.warn("[ClassBell Startup] Model list returned empty; skipping ID verification.");
+      console.warn(
+        "[ClassBell Startup] Gemini returned an empty model list; skipping model verification."
+      );
       return;
     }
-    for (const configured of MODEL_CONFIG.fallbackOrder) {
-      if (!availableIds.has(configured)) {
-        console.error(
-          `[ClassBell Startup] Configured model "${configured}" was NOT found in available Gemini models!`
-        );
-      } else {
-        console.info(`[ClassBell Startup] Verified configured model: ${configured}`);
-      }
+    const missing = fallbackOrder.filter((id) => !availableIds.has(id));
+    if (missing.length > 0) {
+      console.warn(
+        `[ClassBell Startup] Model(s) not listed by Gemini API: ${missing.join(", ")}.`
+      );
+    } else {
+      console.info(
+        `[ClassBell Startup] Verified Gemini models: ${fallbackOrder.join(", ")}.`
+      );
     }
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
-    console.warn(`[ClassBell Startup] Could not list models during self-test: ${msg.slice(0, 160)}`);
+    if (isGeminiAuthError(msg)) {
+      onInvalidKey?.();
+      console.warn(
+        "[ClassBell Startup] GEMINI_API_KEY was rejected (401/403); online AI scanning disabled — offline features work normally."
+      );
+      return;
+    }
+    console.warn(
+      `[ClassBell Startup] Could not verify Gemini models at startup (${msg.slice(0, 80)}); online features will retry on request.`
+    );
   }
 }
 
@@ -159,12 +238,10 @@ async function callGeminiWithFallback(
   let lastError: unknown = null;
   const now = Date.now();
 
+  const configured = getConfiguredModels();
   const orderedModels = preferredModel
-    ? [
-        preferredModel,
-        ...MODEL_CONFIG.fallbackOrder.filter((m) => m !== preferredModel),
-      ]
-    : [...MODEL_CONFIG.fallbackOrder];
+    ? Array.from(new Set([preferredModel, ...configured.fallbackOrder]))
+    : configured.fallbackOrder;
 
   const activeModels = orderedModels.filter(
     (m) => (modelCooldownUntil.get(m) ?? 0) <= now
@@ -300,6 +377,10 @@ async function callGeminiWithFallback(
           );
         }
 
+        if (isGeminiAuthError(msg)) {
+          throw new Error("GEMINI_AUTH_UNAVAILABLE");
+        }
+
         const isOverloaded =
           lower.includes("503") ||
           lower.includes("unavailable") ||
@@ -311,12 +392,17 @@ async function callGeminiWithFallback(
           lower.includes("502") ||
           lower.includes("504");
 
+        if (isGeminiResourceExhaustedError(msg)) {
+          lastError = new Error("GEMINI_QUOTA_EXHAUSTED");
+          modelCooldownUntil.set(modelId, Date.now() + MODEL_CONFIG.cooldownSeconds * 1000);
+          persistJsonMap(COOLDOWN_FILE, modelCooldownUntil, 20);
+          break;
+        }
+
         if (
           isOverloaded ||
           lower.includes("404") ||
-          lower.includes("not found") ||
-          lower.includes("daily") ||
-          lower.includes("quota")
+          lower.includes("not found")
         ) {
           modelCooldownUntil.set(modelId, Date.now() + MODEL_CONFIG.cooldownSeconds * 1000);
           persistJsonMap(COOLDOWN_FILE, modelCooldownUntil, 20);
@@ -408,26 +494,33 @@ async function startServer() {
   const app = express();
   app.use(express.json({ limit: "13mb" }));
 
-  const ai = process.env.GEMINI_API_KEY
+  let ai: GoogleGenAI | null = isPlausibleGeminiKey(process.env.GEMINI_API_KEY)
     ? new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
+        apiKey: process.env.GEMINI_API_KEY!.trim(),
         httpOptions: { headers: { "User-Agent": "aistudio-build" } },
       })
     : null;
 
-  void verifyConfiguredModels(ai);
+  void verifyConfiguredModels(ai, () => {
+    ai = null;
+  });
 
   app.post("/api/analyze-routine", async (req, res) => {
     if (!isAllowedSameOrigin(req)) {
       return res.status(403).json({
-        errorCode: "ORIGIN_FORBIDDEN",
+        ok: false,
+        code: ERROR_CODES.AI_UNAVAILABLE,
+        retryable: false,
         message: "Cross-origin requests to this endpoint are not permitted.",
+        fallbackRecommended: true,
       });
     }
 
     if (process.env.DISABLE_AI === "true") {
       return res.status(503).json({
-        errorCode: "AI_DISABLED",
+        ok: false,
+        code: ERROR_CODES.AI_DISABLED,
+        retryable: false,
         message: "AI scanning is temporarily paused. Please add classes manually or import a CR link.",
         fallbackRecommended: true,
       });
@@ -440,8 +533,11 @@ async function startServer() {
 
     if (inFlightDevices.has(clientKey)) {
       return res.status(429).json({
-        errorCode: "ANALYSIS_IN_FLIGHT",
+        ok: false,
+        code: ERROR_CODES.RATE_LIMITED,
+        retryable: true,
         message: "An analysis is already running. Please wait a few seconds.",
+        fallbackRecommended: false,
       });
     }
 
@@ -449,21 +545,28 @@ async function startServer() {
     try {
       const {
         images,
+        imageHash: clientImageHash,
         routineTypeHint = "auto",
+        scanHints: rawScanHints,
         today,
         defaultDurationMinutes = 50,
         bypassCache = false,
       } = req.body as {
         images?: Array<{ mimeType: string; base64: string }>;
+        imageHash?: string;
         routineTypeHint?: "auto" | "weekly" | "exam";
+        scanHints?: ScanUserHints | null;
         today?: string;
         defaultDurationMinutes?: number;
         bypassCache?: boolean;
       };
+      const scanHints = normalizeScanHints(rawScanHints);
 
       if (!Array.isArray(images) || images.length === 0 || images.length > MODEL_CONFIG.maxImagesPerRequest) {
         return res.status(400).json({
-          errorCode: "INVALID_IMAGES",
+          ok: false,
+          code: "INVALID_IMAGES",
+          retryable: false,
           message: "Please select 1 to 4 routine images or PDFs.",
         });
       }
@@ -473,13 +576,17 @@ async function startServer() {
         const mime = (img.mimeType || "image/jpeg").toLowerCase();
         if (!ALLOWED_MIME_TYPES.has(mime)) {
           return res.status(400).json({
-            errorCode: "UNSUPPORTED_FILE_TYPE",
+            ok: false,
+            code: "UNSUPPORTED_FILE_TYPE",
+            retryable: false,
             message: "Only JPG, PNG, WebP images and PDF files are supported.",
           });
         }
         if (typeof img.base64 !== "string" || img.base64.length === 0) {
           return res.status(400).json({
-            errorCode: "INVALID_IMAGE_DATA",
+            ok: false,
+            code: "INVALID_IMAGE_DATA",
+            retryable: false,
             message: "One of the uploaded files could not be read.",
           });
         }
@@ -488,7 +595,9 @@ async function startServer() {
 
       if (totalBytes > MODEL_CONFIG.maxPayloadBytes) {
         return res.status(413).json({
-          errorCode: "PAYLOAD_TOO_LARGE",
+          ok: false,
+          code: "PAYLOAD_TOO_LARGE",
+          retryable: false,
           message: "Total upload size exceeds 12 MB. Please upload fewer pages or compressed screenshots.",
         });
       }
@@ -498,12 +607,30 @@ async function startServer() {
           ? today
           : new Date().toISOString().slice(0, 10);
 
-      const hash = crypto
-        .createHash("sha256")
-        .update(JSON.stringify({ images: images.map((i) => `${i.mimeType}:${i.base64}`), routineTypeHint }))
-        .digest("hex");
+      const configuredModelsForCache = getConfiguredModels();
+      const cacheVersion = await computeSpecCacheVersion({
+        extractionPrompt: EXTRACTION_PROMPT,
+        verificationPrompt: VERIFICATION_PROMPT,
+        schema: ROUTINE_RESPONSE_SCHEMA_DEF,
+        models: [configuredModelsForCache.call1, configuredModelsForCache.call2],
+        knowledgeModules: { core: BD_CORE_KNOWLEDGE, modules: BD_TYPE_MODULES },
+      });
+      const cleanClientHash =
+        typeof clientImageHash === "string" && /^[a-f0-9]{16,128}$/i.test(clientImageHash.trim())
+          ? clientImageHash.trim().toLowerCase()
+          : "";
+      const imageHash =
+        cleanClientHash ||
+        (await hashOrderedFileHashes(
+          await Promise.all(images.map((i) => sha256HexFromString(`${i.mimeType}:${i.base64}`)))
+        ));
+      const hintsHash = await computeHintsHash(
+        scanHints as Record<string, string | undefined> | null,
+        routineTypeHint
+      );
+      const cacheKey = buildRoutineCacheKey(cacheVersion, imageHash, hintsHash);
 
-      const cached = !bypassCache ? analysisCache.get(hash) : undefined;
+      const cached = !bypassCache ? analysisCache.get(cacheKey) : undefined;
       if (cached) {
         return res.json({
           ...cached,
@@ -521,13 +648,19 @@ async function startServer() {
 
       if (!ai) {
         return res.status(503).json({
-          errorCode: "AI_UNAVAILABLE",
-          message: "Online AI extraction is not configured right now. You can add classes manually or import a CR routine.",
+          ok: false,
+          code: ERROR_CODES.AI_UNAVAILABLE,
+          retryable: false,
+          message: "Online AI extraction is unavailable right now. You can add classes manually or import a CR routine.",
           fallbackRecommended: true,
         });
       }
 
-      const extractionInstruction = EXTRACTION_PROMPT.replace("{TODAY}", safeToday);
+      const extractionInstruction = composeExtractionPrompt(EXTRACTION_PROMPT, {
+        today: safeToday,
+        hints: scanHints,
+        routineTypeHint,
+      });
       const verificationInstruction = VERIFICATION_PROMPT.replace("{TODAY}", safeToday);
 
       const orderedImageParts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
@@ -551,7 +684,8 @@ async function startServer() {
       const telemetryCalls: CallTelemetryItem[] = [];
       let recoveryApplied = false;
       let extracted: RawExtractedRoutine;
-      let modelUsed: string = MODEL_CONFIG.fallbackOrder[0];
+      const configuredModels = getConfiguredModels();
+      let modelUsed: string = configuredModels.call1;
       let firstFinishReason = "STOP";
 
       try {
@@ -560,7 +694,7 @@ async function startServer() {
           ai,
           extractionInstruction,
           [...orderedImageParts, { text: hintInstruction }],
-          MODEL_CONFIG.roles.call1,
+          configuredModels.call1,
           "call1",
           telemetryCalls
         );
@@ -645,7 +779,9 @@ async function startServer() {
         extracted.entries = (extracted.entries ?? []).map((e) => ({ ...e, needsReview: true }));
       }
 
-      let validationReport = validateExtractedRoutine(extracted, defaultDurationMinutes);
+      let validationReport = validateExtractedRoutine(extracted, defaultDurationMinutes, {
+        todayIso: safeToday,
+      });
       let callsMade = telemetryCalls.length || 1;
 
       const reasonsForCall2: string[] = [];
@@ -654,7 +790,6 @@ async function startServer() {
         if (["exam_routine", "exam_schedule", "seat_plan"].includes(extracted.documentType)) {
           reasonsForCall2.push(`docType(${extracted.documentType})`);
         }
-        if (validationReport.entries.length >= 15) reasonsForCall2.push(`dense(${validationReport.entries.length})`);
         if (validationReport.entries.some((e) => (e.confidence ?? 1) < 0.85)) reasonsForCall2.push("low_confidence(<0.85)");
         if (images.length > 1) reasonsForCall2.push(`multi_page(${images.length})`);
       } else {
@@ -664,7 +799,6 @@ async function startServer() {
       const shouldRunVerification =
         validationReport.flaggedCount > 0 ||
         ["exam_routine", "exam_schedule", "seat_plan"].includes(extracted.documentType) ||
-        validationReport.entries.length >= 15 ||
         validationReport.entries.some((e) => (e.confidence ?? 1) < 0.85) ||
         images.length > 1;
 
@@ -685,13 +819,15 @@ async function startServer() {
                 text: `Today is ${safeToday}. Call-1 extracted JSON to verify independently:\n${JSON.stringify(extracted)}`,
               },
             ],
-            MODEL_CONFIG.roles.call2,
+            configuredModels.call2,
             "call2",
             telemetryCalls
           );
           call2Ran = true;
           const call2Raw = applyVerificationCorrections(secondCall.parsed);
-          const verifiedReport = validateExtractedRoutine(call2Raw, defaultDurationMinutes);
+          const verifiedReport = validateExtractedRoutine(call2Raw, defaultDurationMinutes, {
+            todayIso: safeToday,
+          });
           const diffedEntries = diffExtractionCalls(
             validationReport.entries,
             verifiedReport.entries,
@@ -745,21 +881,46 @@ async function startServer() {
       if (
         validationReport.entries.length > 0 &&
         !validationReport.isPhotoUnclear &&
+        validationReport.blockingCount === 0 &&
         firstFinishReason !== "MAX_TOKENS"
       ) {
-        analysisCache.set(hash, payload);
+        analysisCache.set(cacheKey, payload);
         persistJsonMap(CACHE_FILE, analysisCache, 120);
       }
       return res.json({ ...payload, callsMade, cached: false, telemetry });
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
+      const lower = msg.toLowerCase();
       console.error("[ClassBell /api/analyze-routine ERROR]:", msg.slice(0, 180));
-      const isQuota = msg.toLowerCase().includes("429") || msg.toLowerCase().includes("quota");
-      return res.status(isQuota ? 429 : 502).json({
-        errorCode: isQuota ? "RATE_LIMITED" : "ANALYSIS_FAILED",
-        message: isQuota
-          ? "Too many routine scans right now. Please wait a few seconds and tap Try again, or enter classes manually."
-          : "Routine reader service is temporarily busy. Please try again or enter classes manually.",
+
+      let status = 503;
+      let code: ClassBellErrorCode = ERROR_CODES.AI_UNAVAILABLE;
+      let retryable = true;
+      let message = "Routine reader service is temporarily busy. Please try again or enter classes manually.";
+
+      if (msg === "GEMINI_AUTH_UNAVAILABLE" || isGeminiAuthError(msg)) {
+        ai = null;
+        status = 503;
+        code = ERROR_CODES.AI_UNAVAILABLE;
+        retryable = false;
+        message = "Online AI scanning is currently unavailable on this server. You can enter classes manually or import a CR routine.";
+      } else if (msg === "GEMINI_QUOTA_EXHAUSTED" || isGeminiResourceExhaustedError(msg)) {
+        status = 429;
+        code = ERROR_CODES.QUOTA_EXHAUSTED;
+        retryable = false;
+        message = "Free-tier AI quota is exhausted right now. Please try again later or enter classes manually.";
+      } else if (lower.includes("429") || lower.includes("rate")) {
+        status = 429;
+        code = ERROR_CODES.RATE_LIMITED;
+        retryable = true;
+        message = "Too many routine scans right now. Please wait a few seconds and tap Try again, or enter classes manually.";
+      }
+
+      return res.status(status).json({
+        ok: false,
+        code,
+        retryable,
+        message,
         fallbackRecommended: true,
       });
     } finally {
@@ -830,6 +991,17 @@ async function startServer() {
     } catch {
       res.status(500).json({ error: "Could not build ZIP archive" });
     }
+  });
+
+  app.get(["/privacy", "/privacy/"], (_req, res) => {
+    const prodPath = path.resolve(process.cwd(), "dist", "privacy", "index.html");
+    const pubPath = path.resolve(process.cwd(), "public", "privacy", "index.html");
+    const target = process.env.NODE_ENV === "production" && fs.existsSync(prodPath) ? prodPath : pubPath;
+    if (fs.existsSync(target)) {
+      res.setHeader("Content-Type", "text/html; charset=utf-8");
+      return res.sendFile(target);
+    }
+    return res.status(404).send("Privacy Policy not found");
   });
 
   const httpServer = http.createServer(app);

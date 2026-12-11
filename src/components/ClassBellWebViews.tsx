@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { Suspense, lazy, useEffect, useMemo, useState } from "react";
 import {
   AlertCircle,
   BellOff,
@@ -13,34 +13,32 @@ import {
   ExternalLink,
   ImagePlus,
   Lock,
-  Moon,
-  Play,
   Plus,
   RefreshCw,
   Share2,
   Smartphone,
-  Square,
-  Sun,
-  Trash2,
   Upload,
   Volume2,
 } from "lucide-react";
-import { ApkDownloadModal } from "./ApkDownloadModal";
-import { GoogleSignInButton } from "./GoogleSignInButton";
 import type { GoogleAuthSession } from "../services/googleAuth";
-import { ASSETS, OEM_GUIDES } from "../data/samples";
+import { ASSETS } from "../data/samples";
+import { FIRST_SCAN_NOTICE } from "../data/firstScanNotice";
 import type {
-  AlarmScope,
   ClassEntry,
   DayCode,
-  LockScreenPrivacy,
   MobileScreen,
-  OemBrand,
   PendingReviewState,
   Routine,
   RoutineType,
+  ScanUserHints,
   UserSettings,
 } from "../types/classbell";
+import {
+  GROUP_HINT_OPTIONS,
+  INSTITUTION_HINT_OPTIONS,
+  SHIFT_HINT_OPTIONS,
+  type InstitutionHintType,
+} from "../../shared/bd-knowledge";
 import {
   DAY_LABELS,
   DAYS_ORDER,
@@ -50,20 +48,39 @@ import {
   STRINGS,
   SUBJECT_ACCENTS,
 } from "../utils/i18n";
+import type { ScanErrorPresentation } from "../utils/aiPauseState";
 import {
   alarmTonePlayer,
-  BUILTIN_RINGTONES,
   computeRoutineAnalysis,
-  exportFullBackupJson,
+  getDatePartsInTimeZone,
   getNextClassOccurrence,
   getWeekParityForDate,
-  jsDayToDayCode,
   matchesSectionAndGroup,
+  normalizeWeekParity,
   resolveEffectiveEntryForDate,
+  resolveEffectiveWeekStartDay,
 } from "../utils/routineEngine";
-import { ClassEditSheet, ReviewGridScreen } from "./ReviewAndEditView";
 
-const ROUTINE_COLOR_TAGS = ["#1D4ED8", "#059669", "#D97706", "#7C3AED", "#DC2626"];
+const LazyReviewGridScreen = lazy(() =>
+  import("./ReviewAndEditView").then((m) => ({ default: m.ReviewGridScreen }))
+);
+const LazyClassEditSheet = lazy(() =>
+  import("./ReviewAndEditView").then((m) => ({ default: m.ClassEditSheet }))
+);
+const LazyRoutineManagerView = lazy(() => import("./RoutineManagerView"));
+const LazyReliabilityView = lazy(() => import("./ReliabilityView"));
+const LazySettingsView = lazy(() => import("./SettingsView"));
+const LazyPrivacyPolicyView = lazy(() => import("./PrivacyPolicyView"));
+const LazyApkDownloadModal = lazy(() =>
+  import("./ApkDownloadModal").then((m) => ({ default: m.ApkDownloadModal }))
+);
+
+const LazyScreenFallback: React.FC<{ lang: "en" | "bn" }> = ({ lang }) => (
+  <div className="max-w-2xl mx-auto rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-8 flex items-center justify-center gap-3 text-xs font-semibold text-slate-500 dark:text-slate-400">
+    <RefreshCw className="w-4 h-4 animate-spin text-blue-600" />
+    <span>{lang === "bn" ? "লোড হচ্ছে..." : "Loading..."}</span>
+  </div>
+);
 
 function minutesToHhmmInput(min: number): string {
   const h = Math.floor(Math.max(0, min) / 60) % 24;
@@ -79,6 +96,15 @@ function hhmmInputToMinutes(val: string, fallback: number): number {
   return Math.max(0, Math.min(23 * 60 + 59, h * 60 + m));
 }
 
+function isRunningInAndroidApp(): boolean {
+  if (typeof window === "undefined") return false;
+  const win = window as unknown as {
+    ClassBellAndroid?: unknown;
+    AndroidBridge?: unknown;
+  };
+  return Boolean(win.ClassBellAndroid || win.AndroidBridge);
+}
+
 interface ClassBellWebViewsProps {
   screen: MobileScreen;
   onNavigate: (s: MobileScreen) => void;
@@ -87,10 +113,25 @@ interface ClassBellWebViewsProps {
   skippedKeys: Set<string>;
   settings: UserSettings;
   onUpdateSettings: (patch: Partial<UserSettings>) => void;
+  scanHints: ScanUserHints;
+  onChangeScanHints: (next: ScanUserHints) => void;
   onAnalyzeFiles: (files: File[], typeHint: "auto" | RoutineType, keepPhoto: boolean) => void;
   onStartManualRoutine: (typeHint: "auto" | RoutineType) => void;
-  analysisError: string | null;
+  analysisError: ScanErrorPresentation | null;
   onClearAnalysisError: () => void;
+  onOpenOwnKeySettings: () => void;
+  onRetryWithSharedFreeScan: () => void;
+  userGeminiKey: string | null;
+  onSaveUserGeminiKey: (apiKey: string) => Promise<void>;
+  onTestUserGeminiKey: (
+    apiKey: string
+  ) => Promise<
+    { ok: true; modelCount: number } | { ok: false; code: string; status: number; message: string }
+  >;
+  onDeleteUserGeminiKey: () => Promise<void>;
+  smallImageWarning: { dims: string } | null;
+  onContinueSmallImage: () => void;
+  onDismissSmallImage: () => void;
   analyzingStep: number;
   pendingReview: PendingReviewState | null;
   onUpdatePendingReview: (next: PendingReviewState) => void;
@@ -113,11 +154,11 @@ interface ClassBellWebViewsProps {
   onRetryOfflineQueue: () => void;
   onRestoreFullBackup: (rawJson: string) => boolean;
   onDeleteAllData: () => void;
+  googleOAuthConfigured: boolean;
   googleSession: GoogleAuthSession | null;
   localUserSession: { name: string; email: string } | null;
   googleAuthLoading: boolean;
   googleAuthError: string | null;
-  googleProjectId: string;
   onDismissGoogleAuthError: () => void;
   onGoogleSignIn: () => void;
   onLocalSignIn: (name: string, email: string) => void;
@@ -132,10 +173,21 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
   skippedKeys,
   settings,
   onUpdateSettings,
+  scanHints,
+  onChangeScanHints,
   onAnalyzeFiles,
   onStartManualRoutine,
   analysisError,
   onClearAnalysisError,
+  onOpenOwnKeySettings,
+  onRetryWithSharedFreeScan,
+  userGeminiKey,
+  onSaveUserGeminiKey,
+  onTestUserGeminiKey,
+  onDeleteUserGeminiKey,
+  smallImageWarning,
+  onContinueSmallImage,
+  onDismissSmallImage,
   analyzingStep,
   pendingReview,
   onUpdatePendingReview,
@@ -158,11 +210,11 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
   onRetryOfflineQueue,
   onRestoreFullBackup,
   onDeleteAllData,
+  googleOAuthConfigured,
   googleSession,
   localUserSession,
   googleAuthLoading,
   googleAuthError,
-  googleProjectId,
   onDismissGoogleAuthError,
   onGoogleSignIn,
   onLocalSignIn,
@@ -173,7 +225,9 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
   const t = STRINGS[lang];
 
   const [now, setNow] = useState(() => new Date());
-  const [selectedDay, setSelectedDay] = useState<DayCode>(() => jsDayToDayCode(new Date().getDay()));
+  const [selectedDay, setSelectedDay] = useState<DayCode>(
+    () => getDatePartsInTimeZone(new Date(), settings.timeZone).dayCode
+  );
   const [homeViewTab, setHomeViewTab] = useState<"today" | "week">("today");
   const [editingEntry, setEditingEntry] = useState<ClassEntry | null>(null);
   const [addingManual, setAddingManual] = useState(false);
@@ -184,30 +238,22 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
   const [todayOverrideStart, setTodayOverrideStart] = useState("09:00");
   const [todayOverrideEnd, setTodayOverrideEnd] = useState("10:00");
 
-  // Settings helper modals
-  const [showCoursePicker, setShowCoursePicker] = useState(false);
-  const [previewToneId, setPreviewToneId] = useState<string | null>(null);
+  // Delete-all confirmation modal
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
 
   // Add routine state
   const [routineTypeHint, setRoutineTypeHint] = useState<"auto" | RoutineType>("auto");
   const [keepPhotoLocally, setKeepPhotoLocally] = useState(true);
+  const [showHintsPanel, setShowHintsPanel] = useState(true);
   const [showPrivacyConsent, setShowPrivacyConsent] = useState(false);
   const [pendingUploadAction, setPendingUploadAction] = useState<(() => void) | null>(null);
-
-  // Test reminder state
-  const [testCountdown, setTestCountdown] = useState<number | null>(null);
-  const [testResultPrompt, setTestResultPrompt] = useState(false);
-  const [showDeepBrandFix, setShowDeepBrandFix] = useState(false);
-
-  // Rename routine inline state
-  const [renamingId, setRenamingId] = useState<string | null>(null);
-  const [renameValue, setRenameValue] = useState("");
+  const [privacyReturnScreen, setPrivacyReturnScreen] = useState<"settings" | "add">("settings");
   const [austImgError, setAustImgError] = useState(false);
 
-  // Local student profile sign-in fallback state
-  const [localName, setLocalName] = useState("");
-  const [localEmail, setLocalEmail] = useState("");
+  const envApkDownloadUrl = (
+    (import.meta as unknown as { env?: Record<string, string | undefined> }).env
+      ?.VITE_APK_DOWNLOAD_URL ?? ""
+  ).trim();
 
   // Android APK download state
   const [apkModal, setApkModal] = useState<{
@@ -251,45 +297,6 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
     };
   }, []);
 
-  useEffect(() => {
-    if (testCountdown === null) return;
-    if (testCountdown <= 0) {
-      setTestCountdown(null);
-      setTestResultPrompt(true);
-      const sampleTarget =
-        entries[0] ??
-        ({
-          id: "test-1",
-          routineId: "test",
-          kind: "class",
-          subjectName: "Data Structures & Algorithms",
-          subjectCode: "CSE 203",
-          teacher: "Dr. Mahmudul Hasan",
-          room: "Room 304",
-          building: "ECE Building",
-          section: "Sec A",
-          dayOfWeek: "SUN",
-          startMinutes: 10 * 60,
-          endMinutes: 11 * 60 + 20,
-          colorSeed: 0,
-          enabled: true,
-          needsReview: false,
-          confidence: 1,
-        } satisfies ClassEntry);
-      if (settings.alarmEnabled || settings.reminderMode === "notification_alarm") {
-        onTriggerAlarm(sampleTarget);
-      } else {
-        onTriggerPopup(sampleTarget);
-      }
-      return;
-    }
-    const timer = window.setTimeout(
-      () => setTestCountdown((c) => (c !== null ? c - 1 : null)),
-      1000
-    );
-    return () => window.clearTimeout(timer);
-  }, [testCountdown, entries, settings.alarmEnabled, settings.reminderMode, onTriggerAlarm, onTriggerPopup]);
-
   const activeRoutineIds = useMemo(
     () => new Set(routines.filter((r) => r.isActive).map((r) => r.id)),
     [routines]
@@ -300,7 +307,15 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
     return entries.filter((e) => {
       if (!e.enabled || !activeRoutineIds.has(e.routineId)) return false;
       const r = routineById.get(e.routineId);
-      if (r && !matchesSectionAndGroup(e, r.selectedSections, r.selectedGroups)) {
+      if (
+        r &&
+        !matchesSectionAndGroup(e, r.selectedSections, r.selectedGroups, {
+          selectedBatches: r.selectedBatches,
+          selectedShifts: r.selectedShifts,
+          selectedStreams: r.selectedStreams,
+          rollNumber: r.rollNumber,
+        })
+      ) {
         return false;
       }
       return true;
@@ -317,11 +332,19 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
     [routines, entries, skippedKeys, settings, now]
   );
 
-  const todayIso = now.toISOString().slice(0, 10);
-  const todayDayCode = jsDayToDayCode(now.getDay());
+  const nowZonedParts = useMemo(
+    () => getDatePartsInTimeZone(now, settings.timeZone),
+    [now, settings.timeZone]
+  );
+  const todayIso = nowZonedParts.dateIso;
+  const todayDayCode = nowZonedParts.dayCode;
+  const effectiveWeekStartDay = useMemo(
+    () => resolveEffectiveWeekStartDay(settings, routines),
+    [settings, routines]
+  );
   const todayParity = useMemo(
-    () => getWeekParityForDate(todayIso, settings.biweeklyWeekAStartDate),
-    [todayIso, settings.biweeklyWeekAStartDate]
+    () => getWeekParityForDate(todayIso, settings.biweeklyWeekAStartDate, effectiveWeekStartDay),
+    [todayIso, settings.biweeklyWeekAStartDate, effectiveWeekStartDay]
   );
   const todayTimeline = useMemo(
     () =>
@@ -330,7 +353,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
           const matchesDay = e.kind === "exam" && e.date ? e.date === todayIso : e.dayOfWeek === todayDayCode;
           if (!matchesDay) return false;
           if (e.isBiweekly && todayParity) {
-            return (e.weekParity ?? "A") === todayParity;
+            return (normalizeWeekParity(e.weekParity) ?? "A") === todayParity;
           }
           return true;
         })
@@ -339,8 +362,11 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
     [visibleActiveEntries, todayIso, todayDayCode, todayParity]
   );
 
-  const criticalPermissionsMissing =
-    !settings.permissions.notifications || !settings.permissions.exactAlarms;
+  const inBrowser = !isRunningInAndroidApp();
+
+  const criticalPermissionsMissing = inBrowser
+    ? !settings.permissions.notifications
+    : !settings.permissions.notifications || !settings.permissions.exactAlarms;
 
   const requestWithPrivacyConsent = (action: () => void) => {
     if (settings.privacyConsentAccepted) {
@@ -357,7 +383,11 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
     const mins = Math.floor((diffSec % 3600) / 60);
     const secs = diffSec % 60;
     const raw =
-      hrs > 0
+      lang === "bn"
+        ? hrs > 0
+          ? `${hrs} ঘণ্টা ${String(mins).padStart(2, "0")} মি. ${String(secs).padStart(2, "0")} সে.`
+          : `${mins} মি. ${String(secs).padStart(2, "0")} সে.`
+        : hrs > 0
         ? `${hrs}h ${String(mins).padStart(2, "0")}m ${String(secs).padStart(2, "0")}s`
         : `${mins}m ${String(secs).padStart(2, "0")}s`;
     return formatDigits(raw, bnDigits);
@@ -367,8 +397,6 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
     () => getGreetingAndTimeForTimeZone(now, settings.timeZone, lang, bnDigits),
     [now, settings.timeZone, lang, bnDigits]
   );
-
-  const oemGuide = OEM_GUIDES[settings.selectedOem];
 
   return (
     <>
@@ -424,13 +452,15 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                 </p>
               </div>
             </div>
-            <a
-              href="/download.html"
+            <button
+              type="button"
+              onClick={handleDownloadApk}
+              disabled={checkingApk}
               className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
             >
               <Download className="w-3.5 h-3.5" />
               {lang === "bn" ? "অ্যান্ড্রয়েড APK" : "Get Android APK"}
-            </a>
+            </button>
           </div>
 
           {routines.length === 0 ? (
@@ -559,7 +589,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                       <button
                         type="button"
                         onClick={() =>
-                          onSkipToday(nextClass.entry.id, nextClass.startDate.toISOString().slice(0, 10))
+                          onSkipToday(nextClass.entry.id, nextClass.occurrenceDateIso)
                         }
                         className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200 transition-colors"
                       >
@@ -909,175 +939,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
             </button>
           </div>
 
-          {!googleSession && !localUserSession ? (
-            <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 sm:p-8 space-y-5">
-              <div className="flex items-start gap-3.5">
-                <div className="w-11 h-11 rounded-2xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center shrink-0">
-                  <Lock className="w-5 h-5 text-blue-600 dark:text-blue-400" />
-                </div>
-                <div className="space-y-1">
-                  <h2 className="text-lg font-extrabold text-slate-900 dark:text-white">
-                    {lang === "bn"
-                      ? "রুটিন যোগ করতে আগে সাইন ইন করুন"
-                      : "Sign in first to add a routine"}
-                  </h2>
-                  <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                    {lang === "bn"
-                      ? "ছবি বা PDF স্ক্যান, CR রুটিন ইম্পোর্ট কিংবা নতুন রুটিন তৈরি করার আগে সাইন ইন করুন।"
-                      : "Before scanning timetable photos, uploading PDFs, importing a CR schedule, or creating a routine, please sign in."}
-                  </p>
-                </div>
-              </div>
-
-              <GoogleSignInButton
-                session={googleSession}
-                loading={googleAuthLoading}
-                language={lang}
-                variant="card"
-                onSignIn={onGoogleSignIn}
-                onSignOut={onGoogleSignOut}
-              />
-
-              {googleAuthError && (
-                <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 space-y-3">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-start gap-2.5">
-                      <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
-                      <div className="space-y-1.5">
-                        <p className="text-xs sm:text-sm font-bold text-amber-950 dark:text-amber-100">
-                          {lang === "bn"
-                            ? `AI Studio প্রজেক্ট (${googleProjectId || "managed"}) সীমাবদ্ধ`
-                            : `Managed OAuth project (${googleProjectId || "sandbox"}) blocks editing`}
-                        </p>
-                        <p className="text-xs text-amber-800 dark:text-amber-200 leading-relaxed">
-                          {googleAuthError}
-                        </p>
-                        <ol className="list-decimal list-inside text-xs text-amber-900 dark:text-amber-100 space-y-1 pt-0.5">
-                          <li>
-                            {lang === "bn"
-                              ? "নিজের Google Cloud Console-এ একটি ফ্রি প্রজেক্ট তৈরি করে সেটিতে Publish App চাপুন ও Project ID এখানে দিন,"
-                              : "Create your own free Google Cloud project, publish its OAuth Consent Screen, and share its Project ID (or set VITE_GOOGLE_OAUTH_CLIENT_ID),"}
-                          </li>
-                          <li>
-                            {lang === "bn"
-                              ? "অথবা এখনই কাজ শুরু করতে নিচের Student Profile দিয়ে সাইন ইন করুন।"
-                              : "Or sign in immediately using the Student Profile form below."}
-                          </li>
-                        </ol>
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={onDismissGoogleAuthError}
-                      className="text-xs font-semibold text-amber-700 dark:text-amber-300 hover:underline shrink-0"
-                    >
-                      {lang === "bn" ? "বন্ধ" : "Dismiss"}
-                    </button>
-                  </div>
-                  <div className="flex flex-wrap gap-2">
-                    <a
-                      href="https://console.cloud.google.com/projectcreate"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold inline-flex items-center gap-1.5"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      {lang === "bn" ? "নিজের Cloud প্রজেক্ট তৈরি করুন" : "Create your own GCP project"}
-                    </a>
-                    <button
-                      type="button"
-                      onClick={onGoogleSignIn}
-                      disabled={googleAuthLoading}
-                      className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 text-xs font-semibold text-amber-900 dark:text-amber-100"
-                    >
-                      {lang === "bn" ? "আবার চেষ্টা করুন" : "Retry Google Sign-In"}
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              <div className="pt-2 border-t border-slate-100 dark:border-slate-800 space-y-3">
-                <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                  {lang === "bn"
-                    ? "অথবা Student Profile দিয়ে তাৎক্ষণিক সাইন ইন করুন"
-                    : "Or continue immediately with your Student Profile"}
-                </p>
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (localName.trim() && localEmail.trim()) {
-                      onLocalSignIn(localName, localEmail);
-                    }
-                  }}
-                  className="grid grid-cols-1 sm:grid-cols-3 gap-2.5"
-                >
-                  <input
-                    type="text"
-                    required
-                    value={localName}
-                    onChange={(e) => setLocalName(e.target.value)}
-                    placeholder={lang === "bn" ? "আপনার নাম" : "Full name"}
-                    className="h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-medium"
-                  />
-                  <input
-                    type="email"
-                    required
-                    value={localEmail}
-                    onChange={(e) => setLocalEmail(e.target.value)}
-                    placeholder={lang === "bn" ? "ইমেইল (যেমন student@gmail.com)" : "Email address"}
-                    className="h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs font-medium"
-                  />
-                  <button
-                    type="submit"
-                    className="h-10 px-4 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition-colors"
-                  >
-                    {lang === "bn" ? "সাইন ইন ও রুটিন যোগ" : "Sign in & Continue"}
-                  </button>
-                </form>
-              </div>
-            </div>
-          ) : (
-            <>
-              {localUserSession && !googleSession ? (
-                <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-4 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-3 min-w-0">
-                    <div className="w-10 h-10 rounded-full bg-blue-600 text-white text-sm font-bold flex items-center justify-center shrink-0">
-                      {localUserSession.name.slice(0, 1).toUpperCase()}
-                    </div>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5 flex-wrap">
-                        <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                          {localUserSession.name}
-                        </p>
-                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 text-[10px] font-bold shrink-0">
-                          {lang === "bn" ? "সাইন ইন সম্পন্ন" : "Student Profile"}
-                        </span>
-                      </div>
-                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                        {localUserSession.email}
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={onGoogleSignOut}
-                    className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-xs font-semibold text-slate-700 dark:text-slate-200"
-                  >
-                    {lang === "bn" ? "সাইন আউট" : "Sign out"}
-                  </button>
-                </div>
-              ) : (
-                <GoogleSignInButton
-                  session={googleSession}
-                  loading={googleAuthLoading}
-                  language={lang}
-                  variant="card"
-                  onSignIn={onGoogleSignIn}
-                  onSignOut={onGoogleSignOut}
-                />
-              )}
-
-              {offlineQueueCount > 0 && (
+          {offlineQueueCount > 0 && (
                 <div className="p-4 rounded-2xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 flex flex-wrap items-center justify-between gap-3">
                   <div className="flex items-center gap-2.5 text-xs font-semibold text-blue-900 dark:text-blue-200">
                     <Clock className="w-4 h-4 text-blue-600 shrink-0" />
@@ -1097,29 +959,98 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                 </div>
               )}
 
+              {smallImageWarning && (
+                <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 space-y-3">
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="space-y-1">
+                      <p className="text-xs sm:text-sm font-semibold text-amber-900 dark:text-amber-200 leading-relaxed">
+                        {lang === "bn"
+                          ? "ছবিটা ছোট, ফলাফল ভুল হতে পারে। তবুও চেষ্টা করবেন?"
+                          : "Image is small, results may be inaccurate. Continue anyway?"}
+                      </p>
+                      {smallImageWarning.dims && (
+                        <p className="text-[11px] text-amber-800 dark:text-amber-300 tabular-nums">
+                          {lang === "bn"
+                            ? `বর্তমান রেজোলিউশন: ${smallImageWarning.dims}px (ভালো ফলাফলের জন্য ≥৮০০px সুপারিশকৃত)`
+                            : `Detected resolution: ${smallImageWarning.dims}px (at least 800px recommended)`}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={onContinueSmallImage}
+                      className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold"
+                    >
+                      {t.continueBtn}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onDismissSmallImage}
+                      className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-amber-200 dark:border-amber-800 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                    >
+                      {t.cancelBtn}
+                    </button>
+                  </div>
+                </div>
+              )}
+
               {analysisError && (
                 <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 space-y-3">
                   <div className="flex items-start gap-2.5">
                     <AlertCircle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
                     <p className="text-xs sm:text-sm font-semibold text-rose-900 dark:text-rose-200 leading-relaxed">
-                      {analysisError}
+                      {analysisError.message}
                     </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
-                    <button
-                      type="button"
-                      onClick={onRetryAnalysis}
-                      className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
-                    >
-                      {t.tryAgainBtn}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onStartManualRoutine(routineTypeHint)}
-                      className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-slate-800 dark:text-slate-200"
-                    >
-                      {lang === "bn" ? "ম্যানুয়ালি ক্লাস যোগ করুন" : "Enter classes manually"}
-                    </button>
+                    {analysisError.showRetry && (
+                      <button
+                        type="button"
+                        onClick={onRetryAnalysis}
+                        className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
+                      >
+                        {t.tryAgainBtn}
+                      </button>
+                    )}
+                    {analysisError.showManualAdd && (
+                      <button
+                        type="button"
+                        onClick={() => onStartManualRoutine(routineTypeHint)}
+                        className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                      >
+                        {t.scanErrorActions.manualAdd}
+                      </button>
+                    )}
+                    {analysisError.showCrImport && (
+                      <button
+                        type="button"
+                        onClick={onOpenCrImport}
+                        className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                      >
+                        {t.scanErrorActions.crImport}
+                      </button>
+                    )}
+                    {analysisError.showUseOwnKey && (
+                      <button
+                        type="button"
+                        onClick={onOpenOwnKeySettings}
+                        className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+                      >
+                        {t.scanErrorActions.useOwnKey}
+                      </button>
+                    )}
+                    {analysisError.showSharedFallback && (
+                      <button
+                        type="button"
+                        onClick={onRetryWithSharedFreeScan}
+                        className="px-3.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-800 text-xs font-semibold text-slate-800 dark:text-slate-200"
+                      >
+                        {t.scanErrorActions.useSharedFallback}
+                      </button>
+                    )}
                   </div>
                 </div>
               )}
@@ -1140,7 +1071,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                       key={opt.id}
                       type="button"
                       onClick={() => setRoutineTypeHint(opt.id)}
-                      className={`py-2.5 rounded-xl text-xs font-semibold transition-colors ${
+                      className={`min-h-[44px] py-2.5 rounded-xl text-xs font-semibold transition-colors ${
                         routineTypeHint === opt.id
                           ? "bg-blue-600 text-white"
                           : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300"
@@ -1151,6 +1082,219 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                   ))}
                 </div>
               </div>
+
+              {/* Skippable Institution Hints (remembered locally, sent to AI & used to pre-filter master routines) */}
+              {(() => {
+                const hasAnyHint = Boolean(
+                  scanHints.institutionType ||
+                    scanHints.classOrSemester?.trim() ||
+                    scanHints.section?.trim() ||
+                    scanHints.group?.trim() ||
+                    scanHints.shift?.trim()
+                );
+                const selectedInstObj = INSTITUTION_HINT_OPTIONS.find(
+                  (o) => o.id === scanHints.institutionType
+                );
+                const summaryParts = [
+                  selectedInstObj ? (lang === "bn" ? selectedInstObj.labelBn : selectedInstObj.labelEn) : null,
+                  scanHints.classOrSemester?.trim() || null,
+                  scanHints.section?.trim() ? `Sec ${scanHints.section.trim()}` : null,
+                  scanHints.group?.trim() || null,
+                  scanHints.shift?.trim() || null,
+                ].filter(Boolean);
+
+                return (
+                  <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div>
+                        <p className="text-xs font-bold text-slate-900 dark:text-white">
+                          {lang === "bn"
+                            ? "প্রতিষ্ঠানের ধরন ও তথ্য (ঐচ্ছিক — স্কিপ করা যাবে)"
+                            : "Institution & class hints (optional — skippable)"}
+                        </p>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {!showHintsPanel && summaryParts.length > 0
+                            ? summaryParts.join(" · ")
+                            : lang === "bn"
+                            ? "সঠিক ধরন দিলে AI নির্ভুলভাবে পড়ে এবং বড় মাস্টার রুটিন থেকে আপনার অংশ আলাদা করে।"
+                            : "Improves scan accuracy and pre-filters large master routines. Saved on this device."}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        {hasAnyHint && (
+                          <button
+                            type="button"
+                            onClick={() => onChangeScanHints({})}
+                            className="px-2.5 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:text-rose-600"
+                          >
+                            {lang === "bn" ? "মুছুন" : "Clear"}
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setShowHintsPanel((v) => !v)}
+                          className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-[11px] font-semibold text-blue-600 dark:text-blue-400"
+                        >
+                          {showHintsPanel
+                            ? lang === "bn"
+                              ? "স্কিপ"
+                              : "Skip"
+                            : lang === "bn"
+                            ? "পরিবর্তন"
+                            : "Edit"}
+                        </button>
+                      </div>
+                    </div>
+
+                    {showHintsPanel && (
+                      <div className="space-y-4 pt-1">
+                        <div className="space-y-1.5">
+                          <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                            {lang === "bn" ? "প্রতিষ্ঠানের ধরন" : "Institution type"}
+                          </p>
+                          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                            {INSTITUTION_HINT_OPTIONS.map((opt) => {
+                              const active = scanHints.institutionType === opt.id;
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  onClick={() =>
+                                    onChangeScanHints({
+                                      ...scanHints,
+                                      institutionType: active
+                                        ? undefined
+                                        : (opt.id as InstitutionHintType),
+                                    })
+                                  }
+                                  className={`min-h-[44px] px-3 py-2 rounded-xl text-left text-xs font-semibold transition-colors border ${
+                                    active
+                                      ? "bg-blue-600 text-white border-blue-600"
+                                      : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:border-blue-400"
+                                  }`}
+                                >
+                                  {lang === "bn" ? opt.labelBn : opt.labelEn}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                              {lang === "bn"
+                                ? "শ্রেণি / বর্ষ / সেমিস্টার (ঐচ্ছিক)"
+                                : "Class / Year / Semester (optional)"}
+                            </label>
+                            <input
+                              type="text"
+                              value={scanHints.classOrSemester ?? ""}
+                              onChange={(e) =>
+                                onChangeScanHints({
+                                  ...scanHints,
+                                  classOrSemester: e.target.value || undefined,
+                                })
+                              }
+                              placeholder={
+                                lang === "bn"
+                                  ? "যেমন: ১০ম, একাদশ, ৩য় সেমিস্টার, দাখিল"
+                                  : "e.g. Class 10, XI, 3rd Semester, Alim"
+                              }
+                              className="w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                              {lang === "bn" ? "সেকশন / শাখা (ঐচ্ছিক)" : "Section (optional)"}
+                            </label>
+                            <input
+                              type="text"
+                              value={scanHints.section ?? ""}
+                              onChange={(e) =>
+                                onChangeScanHints({
+                                  ...scanHints,
+                                  section: e.target.value || undefined,
+                                })
+                              }
+                              placeholder={lang === "bn" ? "যেমন: A, ক, B1" : "e.g. A, B, ক"}
+                              className="w-full h-11 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+                            />
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div className="space-y-1.5">
+                            <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                              {lang === "bn" ? "বিভাগ / গ্রুপ (ঐচ্ছিক)" : "Group / Stream (optional)"}
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              {GROUP_HINT_OPTIONS.map((g) => {
+                                const active =
+                                  scanHints.group === g.value ||
+                                  scanHints.group === g.labelBn ||
+                                  scanHints.group === g.labelEn;
+                                return (
+                                  <button
+                                    key={g.value}
+                                    type="button"
+                                    onClick={() =>
+                                      onChangeScanHints({
+                                        ...scanHints,
+                                        group: active ? undefined : g.value,
+                                      })
+                                    }
+                                    className={`min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                                      active
+                                        ? "bg-blue-600 text-white border-blue-600"
+                                        : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300"
+                                    }`}
+                                  >
+                                    {lang === "bn" ? g.labelBn : g.labelEn}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <div className="space-y-1.5">
+                            <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
+                              {lang === "bn" ? "শিফট (ঐচ্ছিক)" : "Shift (optional)"}
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              {SHIFT_HINT_OPTIONS.map((sh) => {
+                                const active =
+                                  scanHints.shift === sh.value ||
+                                  scanHints.shift === sh.labelBn ||
+                                  scanHints.shift === sh.labelEn;
+                                return (
+                                  <button
+                                    key={sh.value}
+                                    type="button"
+                                    onClick={() =>
+                                      onChangeScanHints({
+                                        ...scanHints,
+                                        shift: active ? undefined : sh.value,
+                                      })
+                                    }
+                                    className={`min-h-[40px] px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                                      active
+                                        ? "bg-blue-600 text-white border-blue-600"
+                                        : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300"
+                                    }`}
+                                  >
+                                    {lang === "bn" ? sh.labelBn : sh.labelEn}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="block rounded-3xl bg-blue-600 hover:bg-blue-700 text-white p-5 cursor-pointer transition-colors">
@@ -1245,8 +1389,36 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
                   </div>
                 </button>
               </div>
-            </>
-          )}
+
+              <div className="rounded-2xl bg-slate-100/80 dark:bg-slate-900/70 border border-slate-200 dark:border-slate-800 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="text-slate-600 dark:text-slate-300 inline-flex items-center gap-2">
+                  <Lock className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                  {lang === "bn"
+                    ? "রুটিন আপনার ডিভাইসেই থাকে; স্ক্যান করলে ছবি Google AI-তে পাঠানো হয়।"
+                    : "Routines stay on your device; scanning sends the photo to Google AI."}
+                </span>
+                <div className="flex items-center gap-3">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPrivacyReturnScreen("add");
+                      onNavigate("privacy");
+                    }}
+                    className="font-bold text-blue-600 dark:text-blue-400 hover:underline"
+                  >
+                    {lang === "bn" ? "Privacy Policy পড়ুন" : "Read Privacy Policy"}
+                  </button>
+                  <a
+                    href={`/privacy${lang === "bn" ? "?lang=bn" : ""}`}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 inline-flex items-center gap-1"
+                  >
+                    /privacy
+                    <ExternalLink className="w-3 h-3" />
+                  </a>
+                </div>
+              </div>
         </div>
       )}
 
@@ -1351,1025 +1523,98 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
       )}
 
       {screen === "review" && pendingReview && (
-        <ReviewGridScreen
-          review={pendingReview}
-          language={lang}
-          banglaDigits={bnDigits}
-          onUpdateReview={onUpdatePendingReview}
-          onConfirmSave={onConfirmReview}
-          onCancel={onCancelReview}
-          onOpenCrShare={onOpenCrShare}
-        />
+        <Suspense fallback={<LazyScreenFallback lang={lang} />}>
+          <LazyReviewGridScreen
+            review={pendingReview}
+            language={lang}
+            banglaDigits={bnDigits}
+            timeZone={settings.timeZone}
+            onUpdateReview={onUpdatePendingReview}
+            onConfirmSave={onConfirmReview}
+            onCancel={onCancelReview}
+            onOpenCrShare={onOpenCrShare}
+          />
+        </Suspense>
       )}
 
       {screen === "routines" && (
-        <div className="space-y-6">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white">
-                {lang === "bn" ? "রুটিন ম্যানেজার" : "Routine manager"}
-              </h1>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                {lang === "bn"
-                  ? "সক্রিয় রুটিন, CR শেয়ার এবং ছুটির মোড পরিচালনা করুন"
-                  : "Activate, rename, share with classmates, or pause during vacation"}
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onOpenCrImport}
-                className="px-4 py-2 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 text-xs font-bold inline-flex items-center gap-1.5"
-              >
-                <Upload className="w-4 h-4" />
-                {t.importRoutineBtn}
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigate("add")}
-                className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold inline-flex items-center gap-1.5"
-              >
-                <Plus className="w-4 h-4" />
-                {t.addRoutine}
-              </button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <div className="lg:col-span-8 space-y-3">
-              {routines.length === 0 ? (
-                <div className="p-8 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-center space-y-3">
-                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-300">{t.emptyTitle}</p>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate("add")}
-                    className="px-5 py-2.5 rounded-2xl bg-blue-600 text-white text-xs font-bold"
-                  >
-                    {t.addRoutine}
-                  </button>
-                </div>
-              ) : (
-                routines.map((r) => {
-                  const rEntries = entries.filter((e) => e.routineId === r.id);
-                  const rAnalysis = computeRoutineAnalysis(rEntries);
-                  return (
-                    <div
-                      key={r.id}
-                      className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3"
-                    >
-                      <div className="flex items-start justify-between gap-3">
-                        <div className="min-w-0 flex-1">
-                          {renamingId === r.id ? (
-                            <div className="flex gap-2">
-                              <input
-                                type="text"
-                                value={renameValue}
-                                onChange={(e) => setRenameValue(e.target.value)}
-                                className="flex-1 h-9 px-3 rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
-                              />
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (renameValue.trim()) onRenameRoutine(r.id, renameValue.trim());
-                                  setRenamingId(null);
-                                }}
-                                className="px-3 rounded-xl bg-blue-600 text-white text-xs font-semibold"
-                              >
-                                Save
-                              </button>
-                            </div>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setRenamingId(r.id);
-                                setRenameValue(r.title);
-                              }}
-                              className="text-left"
-                            >
-                              <h3 className="text-base font-bold text-slate-900 dark:text-white leading-snug hover:text-blue-600">
-                                {r.title}
-                              </h3>
-                            </button>
-                          )}
-                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 tabular-nums">
-                            {r.type === "exam"
-                              ? lang === "bn"
-                                ? "পরীক্ষার সময়সূচি"
-                                : "Exam schedule"
-                              : lang === "bn"
-                              ? "সাপ্তাহিক রুটিন"
-                              : "Weekly routine"}{" "}
-                            · {formatDigits(rEntries.length, bnDigits)}{" "}
-                            {lang === "bn" ? "টি এন্ট্রি" : "entries"}
-                            {" · "}
-                            {formatDigits(rAnalysis.totalWeeklyHours, bnDigits)}{" "}
-                            {lang === "bn" ? "ঘণ্টা/সপ্তাহ" : "hrs/wk"}
-                            {rAnalysis.hasCreditData && rAnalysis.totalCreditHours !== null
-                              ? ` · ${formatDigits(rAnalysis.totalCreditHours, bnDigits)} Cr`
-                              : ""}
-                            {rAnalysis.alternatives.length > 0
-                              ? ` · ${formatDigits(rAnalysis.alternatives.length, bnDigits)} ${
-                                  lang === "bn" ? "বিকল্প" : "alt"
-                                }`
-                              : ""}
-                          </p>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={() => onToggleRoutineActive(r.id)}
-                          className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors ${
-                            r.isActive
-                              ? "bg-emerald-100 dark:bg-emerald-950 text-emerald-700 dark:text-emerald-300"
-                              : "bg-slate-100 dark:bg-slate-800 text-slate-500"
-                          }`}
-                        >
-                          {r.isActive ? (lang === "bn" ? "সক্রিয়" : "Active") : lang === "bn" ? "বন্ধ" : "Paused"}
-                        </button>
-                      </div>
-
-                      {(rAnalysis.hasCreditData || rAnalysis.alternatives.length > 0) && (
-                        <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 space-y-1.5 text-[11px]">
-                          <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-700 dark:text-slate-300">
-                            {rAnalysis.courses
-                              .filter((c) => c.creditHours !== null)
-                              .map((c) => (
-                                <span key={c.key} className="tabular-nums">
-                                  <span className="font-semibold">{c.courseCode || c.courseTitle}</span>:{" "}
-                                  {formatDigits(c.creditHours ?? 0, bnDigits)} Cr
-                                </span>
-                              ))}
-                          </div>
-                          {rAnalysis.alternatives.length > 0 && (
-                            <p className="text-amber-700 dark:text-amber-300 font-medium">
-                              {lang === "bn" ? "বিকল্প:" : "Alternatives:"}{" "}
-                              {rAnalysis.alternatives
-                                .map((a) => `${a.primaryCourse}${a.options.length ? ` / ${a.options.join(", ")}` : ""}`)
-                                .join(" · ")}
-                            </p>
-                          )}
-                        </div>
-                      )}
-
-                      <div className="flex items-center justify-between gap-2 pt-2">
-                        <div className="flex items-center gap-1.5">
-                          {ROUTINE_COLOR_TAGS.map((hex) => {
-                            const selected = (r.colorTagHex || "#1D4ED8") === hex;
-                            return (
-                              <button
-                                key={hex}
-                                type="button"
-                                onClick={() => onChangeRoutineColor(r.id, hex)}
-                                aria-label={`Color tag ${hex}`}
-                                className={`w-6 h-6 rounded-full border-2 transition-transform ${
-                                  selected
-                                    ? "scale-110 border-slate-900 dark:border-white"
-                                    : "border-transparent opacity-70 hover:opacity-100"
-                                }`}
-                                style={{ backgroundColor: hex }}
-                              />
-                            );
-                          })}
-                        </div>
-                        <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                          {r.selectedSections.length > 0
-                            ? `${lang === "bn" ? "সেকশন:" : "Filter:"} ${r.selectedSections.join(", ")}`
-                            : lang === "bn"
-                            ? "সব সেকশন"
-                            : "All sections"}
-                        </span>
-                      </div>
-
-                      <div className="flex items-center gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
-                        <button
-                          type="button"
-                          onClick={() => onOpenCrShare(r, rEntries)}
-                          className="flex-1 min-h-[44px] py-2.5 px-4 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold flex items-center justify-center gap-2 transition-colors"
-                        >
-                          <Share2 className="w-4 h-4" />
-                          {t.shareWithClassmates}
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteRoutine(r.id)}
-                          className="min-h-[44px] min-w-[44px] p-2.5 rounded-2xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 hover:bg-rose-100 flex items-center justify-center"
-                          aria-label="Delete routine"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-
-            <div className="lg:col-span-4 space-y-4">
-              <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <p className="text-sm font-bold text-slate-900 dark:text-white">
-                      {lang === "bn" ? "ছুটির মোড" : "Vacation mode"}
-                    </p>
-                    <p className="text-xs text-slate-500 dark:text-slate-400">
-                      {lang === "bn"
-                        ? "নির্দিষ্ট তারিখ পর্যন্ত অ্যালার্ম বিরতি"
-                        : "Pause all reminders until a chosen date"}
-                    </p>
-                  </div>
-                  <input
-                    type="checkbox"
-                    checked={settings.vacationModeEnabled}
-                    onChange={(e) => onUpdateSettings({ vacationModeEnabled: e.target.checked })}
-                    className="w-5 h-5 accent-blue-600"
-                  />
-                </div>
-                {settings.vacationModeEnabled && (
-                  <input
-                    type="date"
-                    value={settings.vacationUntilDate ?? ""}
-                    onChange={(e) => onUpdateSettings({ vacationUntilDate: e.target.value || null })}
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
-                  />
-                )}
-              </div>
-
-              <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-2.5">
-                <p className="text-sm font-bold text-slate-900 dark:text-white">
-                  {lang === "bn" ? "পাক্ষিক ল্যাব (Week A শুরু)" : "Biweekly Week-A anchor"}
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {lang === "bn"
-                    ? "সপ্তাহ-A যে সপ্তাহে শুরু হবে তার তারিখ দিন"
-                    : "Pick any date inside Week A for 0.75-credit / odd-even lab weeks"}
-                </p>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="date"
-                    value={settings.biweeklyWeekAStartDate ?? ""}
-                    onChange={(e) =>
-                      onUpdateSettings({ biweeklyWeekAStartDate: e.target.value || null })
-                    }
-                    className="flex-1 h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-xs"
-                  />
-                  {settings.biweeklyWeekAStartDate && (
-                    <button
-                      type="button"
-                      onClick={() => onUpdateSettings({ biweeklyWeekAStartDate: null })}
-                      className="px-3 h-10 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold"
-                    >
-                      {lang === "bn" ? "মুছুন" : "Clear"}
-                    </button>
-                  )}
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+        <Suspense fallback={<LazyScreenFallback lang={lang} />}>
+          <LazyRoutineManagerView
+            routines={routines}
+            entries={entries}
+            settings={settings}
+            onUpdateSettings={onUpdateSettings}
+            onNavigate={onNavigate}
+            onToggleRoutineActive={onToggleRoutineActive}
+            onRenameRoutine={onRenameRoutine}
+            onChangeRoutineColor={onChangeRoutineColor}
+            onDeleteRoutine={onDeleteRoutine}
+            onOpenCrShare={onOpenCrShare}
+            onOpenCrImport={onOpenCrImport}
+          />
+        </Suspense>
       )}
 
       {screen === "reliability" && (
-        <div className="space-y-6">
-          <div>
-            <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white">
-              {lang === "bn" ? "রিমাইন্ডার নির্ভরযোগ্য করুন" : "Make reminders reliable"}
-            </h1>
-            <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
-              {lang === "bn"
-                ? "বাংলাদেশি ফোনে ব্যাকগ্রাউন্ড অ্যালার্ম চালু রাখতে নিচের ধাপগুলো যাচাই করুন"
-                : "Ensure alarms fire on time across Xiaomi, Samsung, Oppo, Realme, Vivo, Infinix, Tecno, Walton & Symphony"}
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-            <div className="lg:col-span-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
-              {[
-                {
-                  key: "notifications" as const,
-                  title: lang === "bn" ? "নোটিফিকেশন অনুমতি (Android 13+)" : "Notification permission (Android 13+)",
-                  desc: lang === "bn" ? "ক্লাসের পপ-আপ কার্ড দেখানোর জন্য" : "Required to show Room & Class pop-up alerts",
-                },
-                {
-                  key: "exactAlarms" as const,
-                  title: lang === "bn" ? "সঠিক সময়ে অ্যালার্ম অনুমতি" : "Exact alarm access",
-                  desc: lang === "bn" ? "Doze মোডেও ঠিক ১০ মিনিট আগে বাজার জন্য" : "Fires on time during Doze & standby",
-                },
-                {
-                  key: "fullScreenIntent" as const,
-                  title: lang === "bn" ? "লক-স্ক্রিন অ্যালার্ট অনুমতি (Android 14+)" : "Full-screen alert (Android 14+)",
-                  desc: lang === "bn" ? "ফোন লক থাকলেও স্ক্রিনে অ্যালার্ম দেখায়" : "Shows Class Alert over your lock screen",
-                },
-                {
-                  key: "batteryExcluded" as const,
-                  title: lang === "bn" ? "ব্যাটারি সেভার থেকে বাদ দিন" : "Exclude from battery optimization",
-                  desc: lang === "bn" ? "সিস্টেম যেন অ্যাপ বন্ধ না করে" : "Stops phone from killing background timers",
-                },
-              ].map((item) => {
-                const granted = settings.permissions[item.key];
-                return (
-                  <button
-                    key={item.key}
-                    type="button"
-                    onClick={() =>
-                      onUpdateSettings({
-                        permissions: { ...settings.permissions, [item.key]: !granted },
-                      })
-                    }
-                    className="w-full p-4 text-left flex items-center justify-between gap-3"
-                  >
-                    <div className="min-w-0">
-                      <p className="text-sm font-bold text-slate-900 dark:text-white">{item.title}</p>
-                      <p className="text-xs text-slate-500 dark:text-slate-400">{item.desc}</p>
-                    </div>
-                    <span
-                      className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 ${
-                        granted
-                          ? "bg-emerald-100 dark:bg-emerald-950 text-emerald-600 dark:text-emerald-400"
-                          : "bg-slate-100 dark:bg-slate-800 text-slate-400"
-                      }`}
-                    >
-                      <Check className="w-4 h-4" />
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-
-            <div className="lg:col-span-6 space-y-4">
-              <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <Smartphone className="w-4 h-4 text-blue-600" />
-                    <span className="text-sm font-bold text-slate-900 dark:text-white">
-                      {lang === "bn" ? "ফোনের ব্র্যান্ড অনুযায়ী গাইড" : "Phone brand guide"}
-                    </span>
-                  </div>
-                  <select
-                    value={settings.selectedOem}
-                    onChange={(e) => {
-                      onUpdateSettings({ selectedOem: e.target.value as OemBrand });
-                      setShowDeepBrandFix(false);
-                    }}
-                    className="text-xs font-semibold rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5"
-                  >
-                    {Object.entries(OEM_GUIDES).map(([k, v]) => (
-                      <option key={k} value={k}>
-                        {v.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {oemGuide.name} · {oemGuide.uiSkin}
-                </p>
-
-                <ol className="space-y-2 text-xs text-slate-700 dark:text-slate-200">
-                  {(lang === "bn" ? oemGuide.stepsBn : oemGuide.stepsEn).map((step, i) => (
-                    <li key={i} className="flex items-start gap-2.5">
-                      <span className="w-5 h-5 rounded-full bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-400 text-[11px] font-bold flex items-center justify-center shrink-0">
-                        {formatDigits(i + 1, bnDigits)}
-                      </span>
-                      <span>{step}</span>
-                    </li>
-                  ))}
-                </ol>
-              </div>
-
-              <div className="rounded-3xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/60 p-5 space-y-3">
-                {nextClass && (
-                  <div className="p-3 rounded-2xl bg-white/80 dark:bg-slate-900/70 border border-blue-200/70 dark:border-blue-800 text-xs">
-                    <p className="text-slate-500 dark:text-slate-400">
-                      {lang === "bn" ? "পরবর্তী নির্ধারিত রিমাইন্ডার" : "Next scheduled reminder"}
-                    </p>
-                    <p className="font-bold text-slate-900 dark:text-white mt-0.5 tabular-nums">
-                      {nextClass.entry.subjectName} · {formatDigits(nextClass.leadMinutes, bnDigits)}{" "}
-                      {lang === "bn" ? "মি. আগে" : "min before"}
-                    </p>
-                  </div>
-                )}
-
-                <button
-                  type="button"
-                  onClick={() => {
-                    setTestResultPrompt(false);
-                    setTestCountdown(10);
-                  }}
-                  className="w-full min-h-[44px] py-3 px-4 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition-colors"
-                >
-                  {testCountdown !== null
-                    ? lang === "bn"
-                      ? `টেস্ট অ্যালার্ট আসছে (${formatDigits(testCountdown, bnDigits)} সে.)...`
-                      : `Firing 10s test reminder in ${testCountdown}s...`
-                    : lang === "bn"
-                    ? "১০ সেকেন্ডে টেস্ট রিমাইন্ডার পাঠান"
-                    : "Send a 10-second test reminder"}
-                </button>
-
-                {testResultPrompt && (
-                  <div className="pt-2 border-t border-blue-200 dark:border-blue-800 space-y-2">
-                    <p className="text-xs font-bold text-slate-900 dark:text-white">{t.didItRing}</p>
-                    <div className="flex gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setTestResultPrompt(false);
-                          setShowDeepBrandFix(false);
-                        }}
-                        className="flex-1 py-2 rounded-xl bg-emerald-600 text-white text-xs font-semibold"
-                      >
-                        {t.yesWorked}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowDeepBrandFix(true)}
-                        className="flex-1 py-2 rounded-xl bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-semibold border border-slate-200 dark:border-slate-700"
-                      >
-                        {t.noShowFix}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {showDeepBrandFix && (
-                  <p className="text-xs text-amber-900 dark:text-amber-200 bg-amber-100/70 dark:bg-amber-950/60 p-3 rounded-xl">
-                    {lang === "bn" ? oemGuide.deepFixBn : oemGuide.deepFixEn}
-                  </p>
-                )}
-              </div>
-
-              <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-3">
-                <p className="text-sm font-bold text-slate-900 dark:text-white">
-                  {lang === "bn" ? "সম্পূর্ণ ব্যাকআপ ও পুনরুদ্ধার" : "Full backup & restore"}
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {lang === "bn"
-                    ? "সব রুটিন, সেটিংস ও বাদ দেওয়া ক্লাস JSON ফাইলে সংরক্ষণ করুন"
-                    : "Export or restore all routines, settings, and skipped dates offline"}
-                </p>
-                <div className="grid grid-cols-2 gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const json = exportFullBackupJson(
-                        routines,
-                        entries,
-                        Array.from(skippedKeys),
-                        settings
-                      );
-                      const blob = new Blob([json], { type: "application/json" });
-                      const url = URL.createObjectURL(blob);
-                      const a = document.createElement("a");
-                      a.href = url;
-                      a.download = `classbell-backup-${todayIso}.json`;
-                      a.click();
-                      URL.revokeObjectURL(url);
-                    }}
-                    className="min-h-[44px] px-3 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-xs font-semibold text-slate-900 dark:text-white inline-flex items-center justify-center gap-1.5"
-                  >
-                    <Download className="w-4 h-4" />
-                    {lang === "bn" ? "ব্যাকআপ এক্সপোর্ট" : "Export backup"}
-                  </button>
-                  <label className="min-h-[44px] px-3 rounded-2xl border border-slate-200 dark:border-slate-700 hover:border-blue-500 text-xs font-semibold text-slate-900 dark:text-white inline-flex items-center justify-center gap-1.5 cursor-pointer">
-                    <input
-                      type="file"
-                      accept=".json,application/json"
-                      className="hidden"
-                      onChange={async (e) => {
-                        const f = e.target.files?.[0];
-                        e.target.value = "";
-                        if (!f) return;
-                        const text = await f.text();
-                        onRestoreFullBackup(text);
-                      }}
-                    />
-                    <Upload className="w-4 h-4" />
-                    {lang === "bn" ? "পুনরুদ্ধার" : "Restore file"}
-                  </label>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
+        <Suspense fallback={<LazyScreenFallback lang={lang} />}>
+          <LazyReliabilityView
+            inBrowser={inBrowser}
+            routines={routines}
+            entries={entries}
+            skippedKeys={skippedKeys}
+            settings={settings}
+            todayIso={todayIso}
+            nextClass={nextClass}
+            checkingApk={checkingApk}
+            onUpdateSettings={onUpdateSettings}
+            onDownloadApk={handleDownloadApk}
+            onTriggerPopup={onTriggerPopup}
+            onTriggerAlarm={onTriggerAlarm}
+            onRestoreFullBackup={onRestoreFullBackup}
+          />
+        </Suspense>
       )}
 
       {screen === "settings" && (
-        <div className="max-w-2xl mx-auto space-y-5">
-          <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white">{t.tabs.settings}</h1>
-
-          {localUserSession && !googleSession ? (
-            <div className="rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 p-4 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-3 min-w-0">
-                <div className="w-10 h-10 rounded-full bg-blue-600 text-white text-sm font-bold flex items-center justify-center shrink-0">
-                  {localUserSession.name.slice(0, 1).toUpperCase()}
-                </div>
-                <div className="min-w-0">
-                  <p className="text-sm font-bold text-slate-900 dark:text-white truncate">
-                    {localUserSession.name}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
-                    {localUserSession.email}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={onGoogleSignOut}
-                className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold text-slate-700 dark:text-slate-200"
-              >
-                {lang === "bn" ? "সাইন আউট" : "Sign out"}
-              </button>
-            </div>
-          ) : (
-            <GoogleSignInButton
-              session={googleSession}
-              loading={googleAuthLoading}
-              language={lang}
-              variant="card"
-              onSignIn={onGoogleSignIn}
-              onSignOut={onGoogleSignOut}
-            />
-          )}
-
-          {/* Alarm & Ringtone Chooser Card */}
-          <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 space-y-4 text-sm">
-            <div className="flex items-center justify-between gap-3">
-              <div>
-                <p className="font-bold text-slate-900 dark:text-white">
-                  {lang === "bn" ? "অ্যালার্ম চালু (ক্লাস ও পরীক্ষা)" : "Alarm (Class & Exam)"}
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {lang === "bn"
-                    ? "নোটিফিকেশনের পাশাপাশি রিং ও লক-স্ক্রিন অ্যালার্ট"
-                    : "Rings with chosen tone, fade-in & lock-screen alert"}
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.alarmEnabled}
-                onChange={(e) =>
-                  onUpdateSettings({
-                    alarmEnabled: e.target.checked,
-                    reminderMode: e.target.checked ? "notification_alarm" : "notification",
-                  })
-                }
-                className="w-5 h-5 accent-blue-600"
-              />
-            </div>
-
-            <div className="space-y-2">
-              <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                {lang === "bn" ? "কোন ক্লাসে অ্যালার্ম বাজবে" : "Alarm scope"}
-              </p>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                {(
-                  [
-                    { id: "all_classes", label: lang === "bn" ? "সব ক্লাস" : "All classes" },
-                    { id: "first_class_only", label: lang === "bn" ? "প্রথম ক্লাস" : "First class" },
-                    { id: "selected_courses", label: lang === "bn" ? "নির্বাচিত কোর্স" : "Courses" },
-                    { id: "exams_only", label: lang === "bn" ? "শুধু পরীক্ষা" : "Exams only" },
-                  ] as Array<{ id: AlarmScope; label: string }>
-                ).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => {
-                      onUpdateSettings({ alarmScope: opt.id });
-                      if (opt.id === "selected_courses") setShowCoursePicker(true);
-                    }}
-                    className={`min-h-[40px] px-2.5 rounded-xl text-xs font-semibold transition-colors whitespace-nowrap ${
-                      settings.alarmScope === opt.id
-                        ? "bg-blue-600 text-white"
-                        : "bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300"
-                    }`}
-                  >
-                    {opt.label}
-                  </button>
-                ))}
-              </div>
-              {settings.alarmScope === "selected_courses" && (
-                <button
-                  type="button"
-                  onClick={() => setShowCoursePicker(true)}
-                  className="w-full min-h-[40px] rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-semibold text-blue-600 dark:text-blue-400"
-                >
-                  {lang === "bn"
-                    ? `কোর্স বাছাই (${formatDigits(settings.selectedAlarmCourseKeys.length, bnDigits)}টি)`
-                    : `Select courses (${settings.selectedAlarmCourseKeys.length} chosen)`}
-                </button>
-              )}
-            </div>
-
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <div>
-                <label className="text-[11px] font-semibold text-slate-500">
-                  {lang === "bn" ? "নোটিফিকেশন আগে" : "Notif lead time"}
-                </label>
-                <select
-                  value={settings.leadTimeMinutes}
-                  onChange={(e) => onUpdateSettings({ leadTimeMinutes: Number(e.target.value) })}
-                  className="mt-1 w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 text-xs font-semibold"
-                >
-                  {[5, 10, 15, 30].map((m) => (
-                    <option key={m} value={m}>
-                      {formatDigits(m, bnDigits)} min
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="text-[11px] font-semibold text-slate-500">
-                  {lang === "bn" ? "অ্যালার্ম আগে" : "Alarm lead time"}
-                </label>
-                <select
-                  value={settings.alarmLeadTimeMinutes}
-                  onChange={(e) =>
-                    onUpdateSettings({ alarmLeadTimeMinutes: Number(e.target.value) })
-                  }
-                  className="mt-1 w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 text-xs font-semibold"
-                >
-                  {[5, 10, 15, 30].map((m) => (
-                    <option key={m} value={m}>
-                      {formatDigits(m, bnDigits)} min
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="text-[11px] font-semibold text-slate-500">
-                  {lang === "bn" ? "প্রস্তুতি/যাতায়াত" : "Prep / travel"}
-                </label>
-                <select
-                  value={settings.prepTravelMinutes}
-                  onChange={(e) => onUpdateSettings({ prepTravelMinutes: Number(e.target.value) })}
-                  className="mt-1 w-full h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 text-xs font-semibold"
-                >
-                  {[0, 15, 30, 45].map((m) => (
-                    <option key={m} value={m}>
-                      {m === 0 ? "0 min" : `+${formatDigits(m, bnDigits)} min`}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold">
-                  {lang === "bn" ? "ধীরে শব্দ বাড়বে" : "Gradual fade-in"}
-                </span>
-                <input
-                  type="checkbox"
-                  checked={settings.alarmGradualVolume}
-                  onChange={(e) => onUpdateSettings({ alarmGradualVolume: e.target.checked })}
-                  className="w-4 h-4 accent-blue-600"
-                />
-              </div>
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold">
-                  {lang === "bn" ? "অটো-স্টপ সময়" : "Auto-stop"}
-                </span>
-                <select
-                  value={settings.alarmAutoStopSeconds}
-                  onChange={(e) =>
-                    onUpdateSettings({ alarmAutoStopSeconds: Number(e.target.value) })
-                  }
-                  className="h-9 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 text-xs font-semibold"
-                >
-                  {[30, 60, 120].map((s) => (
-                    <option key={s} value={s}>
-                      {s}s
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-
-            <div className="space-y-1.5">
-              <div className="flex items-center justify-between text-xs font-semibold">
-                <span>{lang === "bn" ? "অ্যালার্ম ভলিউম" : "Alarm volume"}</span>
-                <span className="tabular-nums">{formatDigits(settings.alarmVolumePercent, bnDigits)}%</span>
-              </div>
-              <input
-                type="range"
-                min={10}
-                max={100}
-                value={settings.alarmVolumePercent}
-                onChange={(e) => onUpdateSettings({ alarmVolumePercent: Number(e.target.value) })}
-                className="w-full accent-blue-600"
-              />
-            </div>
-
-            <div className="space-y-2.5 pt-2 border-t border-slate-100 dark:border-slate-800">
-              <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
-                {lang === "bn" ? "ক্লাস ও পরীক্ষার রিংটোন" : "Ringtone chooser (Class & Exam)"}
-              </p>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="text-[11px] text-slate-500">
-                    {lang === "bn" ? "ক্লাসের সুর" : "Class tone"}
-                  </label>
-                  <div className="flex items-center gap-1.5 mt-1">
-                    <select
-                      value={settings.classRingtoneId}
-                      onChange={(e) => onUpdateSettings({ classRingtoneId: e.target.value })}
-                      className="flex-1 h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 text-xs font-semibold"
-                    >
-                      {BUILTIN_RINGTONES.map((tone) => (
-                        <option key={tone.id} value={tone.id}>
-                          {lang === "bn" ? tone.labelBn : tone.labelEn}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (previewToneId === settings.classRingtoneId) {
-                          alarmTonePlayer.stop();
-                          setPreviewToneId(null);
-                        } else {
-                          alarmTonePlayer.start({
-                            toneId: settings.classRingtoneId,
-                            volume: settings.alarmVolumePercent / 100,
-                            gradual: false,
-                            singlePreview: true,
-                          });
-                          setPreviewToneId(settings.classRingtoneId);
-                        }
-                      }}
-                      aria-label="Preview class ringtone"
-                      className="h-10 w-10 rounded-xl bg-blue-50 dark:bg-blue-950 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0"
-                    >
-                      {previewToneId === settings.classRingtoneId ? (
-                        <Square className="w-3.5 h-3.5" />
-                      ) : (
-                        <Play className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <label className="text-[11px] text-slate-500">
-                    {lang === "bn" ? "পরীক্ষার সুর" : "Exam tone"}
-                  </label>
-                  <div className="flex items-center gap-1.5 mt-1">
-                    <select
-                      value={settings.examRingtoneId}
-                      onChange={(e) => onUpdateSettings({ examRingtoneId: e.target.value })}
-                      className="flex-1 h-10 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-2.5 text-xs font-semibold"
-                    >
-                      {BUILTIN_RINGTONES.map((tone) => (
-                        <option key={tone.id} value={tone.id}>
-                          {lang === "bn" ? tone.labelBn : tone.labelEn}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        if (previewToneId === settings.examRingtoneId) {
-                          alarmTonePlayer.stop();
-                          setPreviewToneId(null);
-                        } else {
-                          alarmTonePlayer.start({
-                            toneId: settings.examRingtoneId,
-                            volume: settings.alarmVolumePercent / 100,
-                            gradual: false,
-                            singlePreview: true,
-                          });
-                          setPreviewToneId(settings.examRingtoneId);
-                        }
-                      }}
-                      aria-label="Preview exam ringtone"
-                      className="h-10 w-10 rounded-xl bg-rose-50 dark:bg-rose-950 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0"
-                    >
-                      {previewToneId === settings.examRingtoneId ? (
-                        <Square className="w-3.5 h-3.5" />
-                      ) : (
-                        <Play className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800 text-sm">
-            <div className="p-4 flex items-center justify-between">
-              <div>
-                <p className="font-bold text-slate-900 dark:text-white">
-                  {lang === "bn" ? "ভাষা / Language" : "Language / ভাষা"}
-                </p>
-                <p className="text-xs text-slate-500">
-                  {lang === "bn" ? "বাংলা সক্রিয়" : "English active"}
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateSettings({
-                    language: lang === "en" ? "bn" : "en",
-                    showBanglaDigits: lang === "en",
-                  })
-                }
-                className="px-3.5 py-2 rounded-xl bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-300 text-xs font-bold"
-              >
-                {lang === "en" ? "Switch to বাংলা" : "Switch to English"}
-              </button>
-            </div>
-
-            <div className="p-4 flex items-center justify-between">
-              <span className="font-bold text-slate-900 dark:text-white">
-                {lang === "bn" ? "বাংলা সংখ্যা (১২৩)" : "Show Bangla digits (১২৩)"}
-              </span>
-              <input
-                type="checkbox"
-                checked={settings.showBanglaDigits}
-                onChange={(e) => onUpdateSettings({ showBanglaDigits: e.target.checked })}
-                className="w-5 h-5 accent-blue-600"
-              />
-            </div>
-
-            <div className="p-4 flex items-center justify-between">
-              <span className="font-bold text-slate-900 dark:text-white">
-                {lang === "bn" ? "ডার্ক মোড" : "Theme"}
-              </span>
-              <button
-                type="button"
-                onClick={() =>
-                  onUpdateSettings({ theme: settings.theme === "dark" ? "light" : "dark" })
-                }
-                className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold inline-flex items-center gap-1.5"
-              >
-                {settings.theme === "dark" ? <Moon className="w-4 h-4" /> : <Sun className="w-4 h-4" />}
-                {settings.theme === "dark" ? "Dark" : "Light"}
-              </button>
-            </div>
-
-            <div className="p-4 flex items-center justify-between gap-2">
-              <span className="font-bold text-slate-900 dark:text-white">
-                {lang === "bn" ? "লক-স্ক্রিন গোপনীয়তা" : "Lock-screen privacy"}
-              </span>
-              <select
-                value={settings.lockScreenPrivacy}
-                onChange={(e) =>
-                  onUpdateSettings({ lockScreenPrivacy: e.target.value as LockScreenPrivacy })
-                }
-                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-semibold"
-              >
-                <option value="show_all">
-                  {lang === "bn" ? "সব তথ্য দেখান" : "Show room & course"}
-                </option>
-                <option value="hide_details">
-                  {lang === "bn" ? "লক-স্ক্রিনে তথ্য লুকান" : "Hide details on lock screen"}
-                </option>
-                <option value="hide_on_lockscreen">
-                  {lang === "bn" ? "লক-স্ক্রিনে দেখাবেন না" : "Hide from lock screen"}
-                </option>
-              </select>
-            </div>
-
-            <div className="p-4 flex items-center justify-between gap-2">
-              <span className="font-bold text-slate-900 dark:text-white">
-                {lang === "bn" ? "টাইমজোন (Timezone)" : "Timezone"}
-              </span>
-              <select
-                value={settings.timeZone ?? "auto"}
-                onChange={(e) => onUpdateSettings({ timeZone: e.target.value })}
-                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-1.5 text-xs font-semibold"
-              >
-                <option value="auto">
-                  {lang === "bn" ? "অটো (ডিভাইস অনুযায়ী)" : "Auto (Device timezone)"}
-                </option>
-                <option value="Asia/Dhaka">Asia/Dhaka (BST)</option>
-                <option value="Asia/Kolkata">Asia/Kolkata (IST)</option>
-                <option value="Asia/Dubai">Asia/Dubai (GST)</option>
-                <option value="Europe/London">Europe/London</option>
-                <option value="America/New_York">America/New_York</option>
-                <option value="America/Los_Angeles">America/Los_Angeles</option>
-                <option value="UTC">UTC</option>
-              </select>
-            </div>
-
-            <div className="p-4 flex items-start justify-between gap-3">
-              <div>
-                <p className="font-bold text-slate-900 dark:text-white">
-                  {lang === "bn"
-                    ? "দিনের প্রথম ক্লাসে ফোনের Clock অ্যালার্ম"
-                    : "Also set Clock-app alarm for first class of each day"}
-                </p>
-                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-                  {lang === "bn"
-                    ? "Clock অ্যাপে তৈরি অ্যালার্ম স্বয়ংক্রিয়ভাবে মোছা যায় না; দ্বিগুণ রিং এড়াতে ঐ ক্লাসে শুধু পপ-আপ যাবে।"
-                    : "Clock-app alarms cannot always be cleaned up automatically; ClassBell sends notification-only for that class to avoid double ringing."}
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.clockAppFirstClassEnabled}
-                onChange={(e) =>
-                  onUpdateSettings({ clockAppFirstClassEnabled: e.target.checked })
-                }
-                className="w-5 h-5 accent-blue-600 shrink-0 mt-0.5"
-              />
-            </div>
-
-            <div className="p-4 flex items-center justify-between">
-              <div>
-                <p className="font-bold text-slate-900 dark:text-white">
-                  {lang === "bn" ? "পরীক্ষার আগের রাত ৮টায় অ্যালার্ট" : "Exam night-before reminder (8 PM)"}
-                </p>
-                <p className="text-xs text-slate-500">
-                  {lang === "bn"
-                    ? `পরীক্ষার দিনে ${formatDigits(settings.examLeadTimeMinutes, bnDigits)} মি. আগে`
-                    : `Exam day lead time: ${settings.examLeadTimeMinutes} min`}
-                </p>
-              </div>
-              <input
-                type="checkbox"
-                checked={settings.examNightBeforeEnabled}
-                onChange={(e) => onUpdateSettings({ examNightBeforeEnabled: e.target.checked })}
-                className="w-5 h-5 accent-blue-600"
-              />
-            </div>
-
-            <button
-              type="button"
-              onClick={handleDownloadApk}
-              disabled={checkingApk}
-              className="w-full p-4 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/50"
-            >
-              <span className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <Download className="w-4 h-4 text-blue-600" />
-                {t.downloadApkBtn}
-              </span>
-              <ChevronRight className="w-4 h-4 text-slate-400" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => onNavigate("privacy")}
-              className="w-full p-4 flex items-center justify-between text-left hover:bg-slate-50 dark:hover:bg-slate-800/50"
-            >
-              <span className="font-bold text-slate-900 dark:text-white flex items-center gap-2">
-                <Lock className="w-4 h-4 text-blue-600" />
-                {lang === "bn" ? "গোপনীয়তা নীতি ও ডেটা মুছুন" : "Privacy Policy & Data Controls"}
-              </span>
-              <ChevronRight className="w-4 h-4 text-slate-400" />
-            </button>
-          </div>
-        </div>
+        <Suspense fallback={<LazyScreenFallback lang={lang} />}>
+          <LazySettingsView
+            inBrowser={inBrowser}
+            routines={routines}
+            settings={settings}
+            activeAnalysis={activeAnalysis}
+            checkingApk={checkingApk}
+            onUpdateSettings={onUpdateSettings}
+            onDownloadApk={handleDownloadApk}
+            onOpenPrivacy={() => {
+              setPrivacyReturnScreen("settings");
+              onNavigate("privacy");
+            }}
+            userGeminiKey={userGeminiKey}
+            onSaveUserGeminiKey={onSaveUserGeminiKey}
+            onTestUserGeminiKey={onTestUserGeminiKey}
+            onDeleteUserGeminiKey={onDeleteUserGeminiKey}
+            googleOAuthConfigured={googleOAuthConfigured}
+            googleSession={googleSession}
+            localUserSession={localUserSession}
+            googleAuthLoading={googleAuthLoading}
+            googleAuthError={googleAuthError}
+            onDismissGoogleAuthError={onDismissGoogleAuthError}
+            onGoogleSignIn={onGoogleSignIn}
+            onLocalSignIn={onLocalSignIn}
+            onGoogleSignOut={onGoogleSignOut}
+          />
+        </Suspense>
       )}
 
       {screen === "privacy" && (
-        <div className="max-w-2xl mx-auto space-y-4">
-          <div className="flex items-center justify-between">
-            <h1 className="text-2xl font-extrabold text-slate-900 dark:text-white">
-              {lang === "bn" ? "গোপনীয়তা ও নিরাপত্তা" : "Privacy Policy"}
-            </h1>
-            <button
-              type="button"
-              onClick={() => onNavigate("settings")}
-              className="px-3.5 py-2 rounded-xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold text-blue-600"
-            >
-              {lang === "bn" ? "ফিরে যান" : "Back to Settings"}
-            </button>
-          </div>
-          <div className="rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-3 text-sm leading-relaxed text-slate-700 dark:text-slate-300">
-            <p>
-              <strong>1. No accounts, no tracking, no ads:</strong> ClassBell never asks you to sign in, never collects analytics, and stores your routines locally on your device.
-            </p>
-            <p>
-              <strong>2. Gemini free-tier photo processing:</strong> Uploaded routine photos are sent to Google Gemini solely to extract the timetable grid. Because ClassBell runs on the free API tier, Google may process prompts under its free-tier terms — do not upload photos containing sensitive personal info.
-            </p>
-            <p>
-              <strong>3. Offline classmate sharing & full delete:</strong> Verified routines travel offline via compact .json, links, or QR code. You can permanently wipe all saved routines, alerts, and settings below.
-            </p>
-          </div>
-
-          <div className="rounded-3xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800 p-5 flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <p className="text-sm font-bold text-rose-900 dark:text-rose-200">
-                {lang === "bn" ? "আমার সব ডেটা মুছে ফেলুন" : "Delete all my data"}
-              </p>
-              <p className="text-xs text-rose-700 dark:text-rose-300">
-                {lang === "bn"
-                  ? "ডিভাইস থেকে সব রুটিন, রিমাইন্ডার এবং সেটিংস স্থায়ীভাবে মুছে যাবে"
-                  : "Erases every routine, alarm, skipped date, and preference on this device"}
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setConfirmDeleteAll(true)}
-              className="min-h-[44px] px-4 rounded-2xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-bold"
-            >
-              {lang === "bn" ? "সব ডেটা মুছুন" : "Delete all data"}
-            </button>
-          </div>
-        </div>
+        <Suspense fallback={<LazyScreenFallback lang={lang} />}>
+          <LazyPrivacyPolicyView
+            language={lang}
+            returnScreen={privacyReturnScreen}
+            onNavigate={onNavigate}
+            onRequestDeleteAll={() => setConfirmDeleteAll(true)}
+          />
+        </Suspense>
       )}
 
       {/* Today Quick Override Modal */}
@@ -2454,56 +1699,7 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
         </div>
       )}
 
-      {/* Selected Courses Picker for Alarm */}
-      {showCoursePicker && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md max-h-[80vh] flex flex-col rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl">
-            <h3 className="text-base font-bold text-slate-900 dark:text-white">
-              {lang === "bn" ? "অ্যালার্মের কোর্স নির্বাচন" : "Select courses for alarm"}
-            </h3>
-            <div className="overflow-y-auto space-y-2 flex-1">
-              {activeAnalysis.courses.map((c) => {
-                const key = (c.courseCode || c.courseTitle).trim().toLowerCase();
-                const selected = settings.selectedAlarmCourseKeys.includes(key);
-                return (
-                  <label
-                    key={c.key}
-                    className="flex items-center gap-3 p-3 rounded-2xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 cursor-pointer"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={selected}
-                      onChange={(e) => {
-                        const next = e.target.checked
-                          ? [...new Set([...settings.selectedAlarmCourseKeys, key])]
-                          : settings.selectedAlarmCourseKeys.filter((k) => k !== key);
-                        onUpdateSettings({ selectedAlarmCourseKeys: next });
-                      }}
-                      className="w-4 h-4 accent-blue-600"
-                    />
-                    <span className="text-xs font-semibold text-slate-900 dark:text-white">
-                      {c.courseCode ? `${c.courseCode} · ` : ""}
-                      {c.courseTitle}
-                    </span>
-                  </label>
-                );
-              })}
-              {activeAnalysis.courses.length === 0 && (
-                <p className="text-xs text-slate-500">
-                  {lang === "bn" ? "কোনো সক্রিয় কোর্স নেই" : "Add an active routine first"}
-                </p>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowCoursePicker(false)}
-              className="h-11 rounded-2xl bg-blue-600 text-white text-xs font-bold"
-            >
-              {lang === "bn" ? "সম্পন্ন" : "Done"}
-            </button>
-          </div>
-        </div>
-      )}
+
 
       {/* Confirm Delete All Data Modal */}
       {confirmDeleteAll && (
@@ -2540,86 +1736,113 @@ export const ClassBellWebViews: React.FC<ClassBellWebViewsProps> = ({
         </div>
       )}
 
-      {/* Privacy Consent Dialog */}
-      {showPrivacyConsent && (
-        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
-          <div className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl">
-            <h3 className="text-base font-bold text-slate-900 dark:text-white">{t.privacyTitle}</h3>
-            <p className="text-xs leading-relaxed text-slate-600 dark:text-slate-300">{t.privacyBody}</p>
-            <label className="flex items-start gap-2.5 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={keepPhotoLocally}
-                onChange={(e) => setKeepPhotoLocally(e.target.checked)}
-                className="mt-0.5 accent-blue-600"
-              />
-              <span>{t.keepPhotoLabel}</span>
-            </label>
-            <div className="flex gap-2.5 pt-1">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowPrivacyConsent(false);
-                  setPendingUploadAction(null);
-                }}
-                className="flex-1 h-11 rounded-2xl bg-slate-100 dark:bg-slate-800 text-xs font-semibold"
-              >
-                {t.cancelBtn}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  onUpdateSettings({ privacyConsentAccepted: true });
-                  setShowPrivacyConsent(false);
-                  const fn = pendingUploadAction;
-                  setPendingUploadAction(null);
-                  fn?.();
-                }}
-                className="flex-1 h-11 rounded-2xl bg-blue-600 text-white text-xs font-bold"
-              >
-                {t.continueBtn}
-              </button>
+      {/* First-Scan One-Time Privacy Notice Dialog */}
+      {showPrivacyConsent && (() => {
+        const notice = FIRST_SCAN_NOTICE[lang];
+        return (
+          <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
+            <div className="w-full max-w-md rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-6 space-y-4 shadow-2xl">
+              <div className="flex items-start justify-between gap-3">
+                <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                  {notice.title}
+                </h3>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPrivacyConsent(false);
+                    setPendingUploadAction(null);
+                  }}
+                  aria-label={t.cancelBtn}
+                  className="text-xs font-semibold text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                >
+                  {t.cancelBtn}
+                </button>
+              </div>
+              <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-200">
+                {notice.body}
+              </p>
+              <label className="flex items-start gap-2.5 text-xs text-slate-600 dark:text-slate-400 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={keepPhotoLocally}
+                  onChange={(e) => setKeepPhotoLocally(e.target.checked)}
+                  className="mt-0.5 accent-blue-600"
+                />
+                <span>{t.keepPhotoLabel}</span>
+              </label>
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowPrivacyConsent(false);
+                    setPendingUploadAction(null);
+                    setPrivacyReturnScreen("add");
+                    onNavigate("privacy");
+                  }}
+                  className="flex-1 h-11 px-3 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-200 text-xs font-bold"
+                >
+                  {notice.readPrivacyBtn}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onUpdateSettings({ privacyConsentAccepted: true });
+                    setShowPrivacyConsent(false);
+                    const fn = pendingUploadAction;
+                    setPendingUploadAction(null);
+                    fn?.();
+                  }}
+                  className="flex-1 h-11 px-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold"
+                >
+                  {notice.confirmBtn}
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Class Edit / Manual Add Sheet */}
       {editingEntry && (
-        <ClassEditSheet
-          entry={editingEntry}
-          isNew={addingManual}
-          routineType={
-            routines.find((r) => r.id === editingEntry.routineId)?.type ?? "weekly"
-          }
-          language={lang}
-          onSave={(updated, multiDays) => {
-            if (addingManual) {
-              onAddManualEntry(updated, multiDays);
-            } else {
-              onUpdateEntry(updated);
+        <Suspense fallback={null}>
+          <LazyClassEditSheet
+            entry={editingEntry}
+            isNew={addingManual}
+            routineType={
+              routines.find((r) => r.id === editingEntry.routineId)?.type ?? "weekly"
             }
-            setEditingEntry(null);
-            setAddingManual(false);
-          }}
-          onDelete={() => {
-            onDeleteEntry(editingEntry.id);
-            setEditingEntry(null);
-          }}
-          onClose={() => {
-            setEditingEntry(null);
-            setAddingManual(false);
-          }}
-        />
+            language={lang}
+            onSave={(updated, multiDays) => {
+              if (addingManual) {
+                onAddManualEntry(updated, multiDays);
+              } else {
+                onUpdateEntry(updated);
+              }
+              setEditingEntry(null);
+              setAddingManual(false);
+            }}
+            onDelete={() => {
+              onDeleteEntry(editingEntry.id);
+              setEditingEntry(null);
+            }}
+            onClose={() => {
+              setEditingEntry(null);
+              setAddingManual(false);
+            }}
+          />
+        </Suspense>
       )}
       {/* Android APK Download Modal */}
       {apkModal.open && (
-        <ApkDownloadModal
-          language={lang}
-          apkAvailable={apkModal.available}
-          apkSizeBytes={apkModal.sizeBytes}
-          onClose={() => setApkModal((prev) => ({ ...prev, open: false }))}
-        />
+        <Suspense fallback={null}>
+          <LazyApkDownloadModal
+            language={lang}
+            apkAvailable={apkModal.available}
+            apkSizeBytes={apkModal.sizeBytes}
+            externalApkUrl={envApkDownloadUrl}
+            onClose={() => setApkModal((prev) => ({ ...prev, open: false }))}
+          />
+        </Suspense>
       )}
     </>
   );

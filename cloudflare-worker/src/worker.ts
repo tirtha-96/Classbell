@@ -1,9 +1,29 @@
 import {
+  BD_CORE_KNOWLEDGE,
+  BD_TYPE_MODULES,
   EXTRACTION_PROMPT,
   MODEL_CONFIG,
   RESPONSE_SCHEMA,
   VERIFICATION_PROMPT,
 } from "./generated-spec";
+import { ERROR_CODES, type ClassBellErrorCode } from "./generated-error-codes";
+import {
+  buildRoutineCacheKey,
+  computeHintsHash,
+  computeSpecCacheVersion,
+  hashOrderedFileHashes,
+  sha256HexFromString,
+} from "./generated-cache-key";
+import {
+  composeExtractionPrompt,
+  normalizeScanHints,
+  type ScanUserHints,
+} from "./generated-bd-knowledge";
+import { validateExtractedRoutine, type RawExtractedRoutine } from "./generated-validator";
+
+interface ExecutionContextLike {
+  waitUntil?(promise: Promise<unknown>): void;
+}
 
 interface KVStore {
   get(key: string): Promise<string | null>;
@@ -30,6 +50,9 @@ export interface Env {
   ALLOWED_ORIGIN?: string;
   DISABLE_AI?: string;
   GLOBAL_DAILY_CAP?: string;
+  CALL2_MAX_CAP_PERCENT?: string;
+  GEMINI_MODEL_CALL1?: string;
+  GEMINI_MODEL_CALL2?: string;
   CLASSBELL_CACHE?: KVStore;
   CLASSBELL_DB?: D1Database;
 }
@@ -119,17 +142,37 @@ function jsonResponse(
   });
 }
 
-async function sha256Hex(input: string): Promise<string> {
-  const data = new TextEncoder().encode(input);
-  const hashBuffer = await crypto.subtle.digest("SHA-256", data);
-  return Array.from(new Uint8Array(hashBuffer))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
+function errorJsonResponse(
+  code: ClassBellErrorCode | string,
+  status: number,
+  retryable: boolean,
+  message?: string,
+  extraHeaders: Record<string, string> = {},
+  extra: Record<string, unknown> = {}
+): Response {
+  return jsonResponse(
+    {
+      ok: false,
+      code,
+      error: code,
+      retryable,
+      ...(message ? { message } : {}),
+      ...extra,
+    },
+    status,
+    extraHeaders
+  );
 }
+
+const RESULT_CACHE_TTL_SECONDS = 60 * 60 * 24 * 60; // 60 days
 
 async function storeGet(env: Env, key: string): Promise<string | null> {
   if (env.CLASSBELL_CACHE) {
-    return env.CLASSBELL_CACHE.get(key);
+    try {
+      return await env.CLASSBELL_CACHE.get(key);
+    } catch {
+      return null;
+    }
   }
   if (env.CLASSBELL_DB) {
     try {
@@ -148,9 +191,24 @@ async function storeGet(env: Env, key: string): Promise<string | null> {
   return null;
 }
 
-async function storePut(env: Env, key: string, value: string, ttlSeconds: number): Promise<void> {
+async function storePut(
+  env: Env,
+  key: string,
+  value: string,
+  ttlSeconds: number,
+  options?: { warnOnFail?: boolean }
+): Promise<void> {
   if (env.CLASSBELL_CACHE) {
-    await env.CLASSBELL_CACHE.put(key, value, { expirationTtl: ttlSeconds });
+    try {
+      await env.CLASSBELL_CACHE.put(key, value, { expirationTtl: ttlSeconds });
+    } catch (err) {
+      if (options?.warnOnFail) {
+        console.warn(
+          "[ClassBell KV] Write skipped (daily write limit or KV failure):",
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
     return;
   }
   if (env.CLASSBELL_DB) {
@@ -169,7 +227,11 @@ async function storePut(env: Env, key: string, value: string, ttlSeconds: number
 
 async function storeDelete(env: Env, key: string): Promise<void> {
   if (env.CLASSBELL_CACHE) {
-    await env.CLASSBELL_CACHE.delete(key);
+    try {
+      await env.CLASSBELL_CACHE.delete(key);
+    } catch {
+      // Non-fatal
+    }
     return;
   }
   if (env.CLASSBELL_DB) {
@@ -197,10 +259,25 @@ async function incrementStat(env: Env, date: string, metric: string, delta = 1):
     }
   }
   if (env.CLASSBELL_CACHE) {
-    const key = `stats:${date}:${metric}`;
-    const current = Number((await env.CLASSBELL_CACHE.get(key)) ?? "0");
-    await env.CLASSBELL_CACHE.put(key, String(current + delta), { expirationTtl: 60 * 60 * 24 * 35 });
+    try {
+      const key = `stats:${date}:${metric}`;
+      const current = Number((await env.CLASSBELL_CACHE.get(key)) ?? "0");
+      await env.CLASSBELL_CACHE.put(key, String(current + delta), { expirationTtl: 60 * 60 * 24 * 35 });
+    } catch {
+      // Non-fatal if KV daily write limit is reached
+    }
   }
+}
+
+function resolveConfiguredModels(env: Env): {
+  call1: string;
+  call2: string;
+  fallbackOrder: string[];
+} {
+  const call1 = env.GEMINI_MODEL_CALL1?.trim() || MODEL_CONFIG.roles.call1;
+  const call2 = env.GEMINI_MODEL_CALL2?.trim() || MODEL_CONFIG.roles.call2;
+  const fallbackOrder = Array.from(new Set([call1, call2, ...MODEL_CONFIG.fallbackOrder]));
+  return { call1, call2, fallbackOrder };
 }
 
 async function readDailyStats(env: Env, date: string): Promise<Record<string, number>> {
@@ -223,7 +300,7 @@ async function readDailyStats(env: Env, date: string): Promise<Record<string, nu
   if (env.CLASSBELL_CACHE) {
     const metricsToCheck = [
       ...STATS_METRICS,
-      ...MODEL_CONFIG.fallbackOrder.map((m) => `model_fail:${m}`),
+      ...resolveConfiguredModels(env).fallbackOrder.map((m) => `model_fail:${m}`),
     ];
     for (const metric of metricsToCheck) {
       const val = Number((await env.CLASSBELL_CACHE.get(`stats:${date}:${metric}`)) ?? "0");
@@ -233,9 +310,40 @@ async function readDailyStats(env: Env, date: string): Promise<Record<string, nu
   return counts;
 }
 
+function computeNextUtcMidnightIso(nowMs = Date.now()): string {
+  const d = new Date(nowMs);
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1, 0, 0, 0, 0)).toISOString();
+}
+
 function resolveGlobalDailyCap(env: Env): number {
   const parsed = Number(env.GLOBAL_DAILY_CAP ?? "");
   return Number.isFinite(parsed) && parsed > 0 ? Math.floor(parsed) : DEFAULT_GLOBAL_DAILY_CAP;
+}
+
+function resolveCall2ThresholdRatio(env: Env): number {
+  const raw = env.CALL2_MAX_CAP_PERCENT?.trim().toLowerCase() ?? "";
+  if (!raw) return 0.7;
+  if (raw === "off" || raw === "false" || raw === "disabled") return 0;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed <= 0) return 0;
+  if (parsed <= 1) return parsed;
+  return Math.min(1, parsed / 100);
+}
+
+async function isCall2Allowed(
+  env: Env,
+  today: string,
+  knownGlobalUsage?: number
+): Promise<boolean> {
+  const threshold = resolveCall2ThresholdRatio(env);
+  if (threshold <= 0) return false;
+  if (!env.CLASSBELL_CACHE && !env.CLASSBELL_DB) return true;
+  const globalCap = resolveGlobalDailyCap(env);
+  const currentGlobal =
+    typeof knownGlobalUsage === "number"
+      ? knownGlobalUsage
+      : Number((await storeGet(env, `quota:global:${today}`)) ?? "0");
+  return currentGlobal <= Math.floor(globalCap * threshold);
 }
 
 async function checkAndIncrementDailyQuota(
@@ -243,9 +351,9 @@ async function checkAndIncrementDailyQuota(
   installId: string,
   ip: string,
   today: string
-): Promise<{ allowed: boolean; code?: string; reason?: string }> {
+): Promise<{ allowed: boolean; code?: string; reason?: string; globalUsage?: number }> {
   if (!env.CLASSBELL_CACHE && !env.CLASSBELL_DB) {
-    return { allowed: true };
+    return { allowed: true, globalUsage: 0 };
   }
 
   const globalCap = resolveGlobalDailyCap(env);
@@ -254,7 +362,7 @@ async function checkAndIncrementDailyQuota(
   if (currentGlobal >= globalCap) {
     return {
       allowed: false,
-      code: "DAILY_GLOBAL_LIMIT_REACHED",
+      code: ERROR_CODES.DAILY_CAP_REACHED,
       reason: "Daily free cloud scan limit reached. Please try again tomorrow, use offline OCR, or deploy with your own Gemini API key.",
     };
   }
@@ -265,7 +373,7 @@ async function checkAndIncrementDailyQuota(
     if (current >= DAILY_CAP_PER_INSTALL) {
       return {
         allowed: false,
-        code: "DAILY_LIMIT_REACHED",
+        code: ERROR_CODES.DAILY_CAP_REACHED,
         reason: "Daily scan limit reached for this device. Try again tomorrow or use offline scanning.",
       };
     }
@@ -277,15 +385,16 @@ async function checkAndIncrementDailyQuota(
     if (currentIp >= DAILY_CAP_PER_IP) {
       return {
         allowed: false,
-        code: "DAILY_LIMIT_REACHED",
+        code: ERROR_CODES.DAILY_CAP_REACHED,
         reason: "Daily scan limit reached for this network. Try again tomorrow or use offline scanning.",
       };
     }
     await storePut(env, ipKey, String(currentIp + 1), 86400);
   }
 
-  await storePut(env, globalKey, String(currentGlobal + 1), 86400);
-  return { allowed: true };
+  const nextGlobal = currentGlobal + 1;
+  await storePut(env, globalKey, String(nextGlobal), 86400);
+  return { allowed: true, globalUsage: nextGlobal };
 }
 
 async function sleepWithJitter(attempt: number): Promise<void> {
@@ -302,8 +411,10 @@ async function callGeminiWithFallback(
   useSimpleSchema = false,
   preferredModel: string = MODEL_CONFIG.roles.call1
 ): Promise<{ modelUsed: string; payload: unknown; finishReason?: string }> {
-  let lastErrorStatus = 500;
-  let lastErrorCode = "UPSTREAM_FAILED";
+  let lastErrorStatus = 503;
+  let lastErrorCode: string = ERROR_CODES.AI_UNAVAILABLE;
+  let lastErrorDetail = "UPSTREAM_FAILED";
+  let lastErrorRetryable = true;
   const now = Date.now();
 
   const fullSchema = RESPONSE_SCHEMA as {
@@ -324,8 +435,9 @@ async function callGeminiWithFallback(
       }
     : RESPONSE_SCHEMA;
 
+  const configured = resolveConfiguredModels(env);
   const candidates: string[] = [];
-  const orderedModels = [preferredModel, ...MODEL_CONFIG.fallbackOrder.filter((model) => model !== preferredModel)];
+  const orderedModels = Array.from(new Set([preferredModel, ...configured.fallbackOrder]));
   for (const modelId of orderedModels) {
     const cooldownRaw = await storeGet(env, `cooldown:${modelId}`);
     const until = cooldownRaw ? Number(cooldownRaw) : 0;
@@ -370,7 +482,9 @@ async function callGeminiWithFallback(
       } catch {
         clearTimeout(callTimer);
         lastErrorStatus = 504;
-        lastErrorCode = "UPSTREAM_TIMEOUT";
+        lastErrorCode = ERROR_CODES.AI_UNAVAILABLE;
+        lastErrorDetail = "UPSTREAM_TIMEOUT";
+        lastErrorRetryable = true;
         await incrementStat(env, today, `model_fail:${modelId}`);
         await storePut(env, `cooldown:${modelId}`, String(Date.now() + MODEL_CONFIG.cooldownSeconds * 1000), 120);
         break;
@@ -381,7 +495,7 @@ async function callGeminiWithFallback(
         const result = (await response.json()) as {
           candidates?: Array<{ finishReason?: string; content?: { parts?: Array<{ text?: string }> } }>;
         };
-        const finishReason = result.candidates?.[0]?.finishReason;
+        const finishReason = String(result.candidates?.[0]?.finishReason ?? "");
         const rawText = result.candidates?.[0]?.content?.parts?.[0]?.text ?? "{}";
         try {
           const parsed = JSON.parse(rawText);
@@ -391,8 +505,10 @@ async function callGeminiWithFallback(
               tokenBudget = 16384;
               continue;
             }
-            lastErrorStatus = 502;
-            lastErrorCode = "MAX_TOKENS";
+            lastErrorStatus = 503;
+            lastErrorCode = ERROR_CODES.AI_UNAVAILABLE;
+            lastErrorDetail = "MAX_TOKENS";
+            lastErrorRetryable = true;
             await incrementStat(env, today, `model_fail:${modelId}`);
             break;
           }
@@ -402,20 +518,34 @@ async function callGeminiWithFallback(
             tokenBudget = 16384;
             continue;
           }
-          lastErrorStatus = 502;
-          lastErrorCode = "INVALID_MODEL_JSON";
+          lastErrorStatus = 503;
+          lastErrorCode = ERROR_CODES.AI_UNAVAILABLE;
+          lastErrorDetail = "INVALID_MODEL_JSON";
+          lastErrorRetryable = true;
           await incrementStat(env, today, `model_fail:${modelId}`);
           break;
         }
       }
 
-      lastErrorStatus = response.status;
+      if (response.status === 401 || response.status === 403) {
+        await incrementStat(env, today, `model_fail:${modelId}`);
+        throw {
+          status: 503,
+          code: ERROR_CODES.AI_UNAVAILABLE,
+          detail: `GEMINI_AUTH_${response.status}`,
+          retryable: false,
+        };
+      }
+
       if (response.status === 400 && !useSimpleSchema) {
         const errText = await response.text();
         if (/schema|constraint|too many states|invalid_argument/i.test(errText)) {
           return callGeminiWithFallback(env, systemInstruction, parts, today, true, preferredModel);
         }
-        lastErrorCode = "MODEL_REQUEST_FAILED";
+        lastErrorStatus = 503;
+        lastErrorCode = ERROR_CODES.AI_UNAVAILABLE;
+        lastErrorDetail = "MODEL_REQUEST_FAILED";
+        lastErrorRetryable = false;
         await incrementStat(env, today, `model_fail:${modelId}`);
         break;
       }
@@ -423,13 +553,20 @@ async function callGeminiWithFallback(
       if (response.status === 429) {
         await incrementStat(env, today, "rate_429");
         const text = await response.text();
-        if (text.toLowerCase().includes("daily") || text.toLowerCase().includes("quota")) {
-          lastErrorCode = "DAILY_QUOTA_EXCEEDED";
+        const lower = text.toLowerCase();
+        if (lower.includes("resource_exhausted") || lower.includes("daily") || lower.includes("quota")) {
+          lastErrorStatus = 429;
+          lastErrorCode = ERROR_CODES.QUOTA_EXHAUSTED;
+          lastErrorDetail = "QUOTA_EXHAUSTED";
+          lastErrorRetryable = false;
           await incrementStat(env, today, `model_fail:${modelId}`);
           await storePut(env, `cooldown:${modelId}`, String(Date.now() + MODEL_CONFIG.cooldownSeconds * 1000), 120);
           break;
         }
-        lastErrorCode = "RATE_LIMITED";
+        lastErrorStatus = 429;
+        lastErrorCode = ERROR_CODES.RATE_LIMITED;
+        lastErrorDetail = "RATE_LIMITED";
+        lastErrorRetryable = true;
         if (attempt < 2) {
           await sleepWithJitter(attempt);
           continue;
@@ -439,8 +576,11 @@ async function callGeminiWithFallback(
         break;
       }
 
-      if (response.status === 503 || response.status === 500 || response.status === 502) {
-        lastErrorCode = "UPSTREAM_UNAVAILABLE";
+      if (response.status === 503 || response.status === 500 || response.status === 502 || response.status === 504) {
+        lastErrorStatus = 503;
+        lastErrorCode = ERROR_CODES.AI_UNAVAILABLE;
+        lastErrorDetail = "UPSTREAM_UNAVAILABLE";
+        lastErrorRetryable = true;
         if (attempt < 2) {
           await sleepWithJitter(attempt);
           continue;
@@ -451,19 +591,30 @@ async function callGeminiWithFallback(
       }
 
       if (response.status === 404) {
-        lastErrorCode = "MODEL_NOT_FOUND";
+        lastErrorStatus = 503;
+        lastErrorCode = ERROR_CODES.AI_UNAVAILABLE;
+        lastErrorDetail = "MODEL_NOT_FOUND";
+        lastErrorRetryable = false;
         await incrementStat(env, today, `model_fail:${modelId}`);
         await storePut(env, `cooldown:${modelId}`, String(Date.now() + MODEL_CONFIG.cooldownSeconds * 1000), 120);
         break;
       }
 
-      lastErrorCode = "MODEL_REQUEST_FAILED";
+      lastErrorStatus = 503;
+      lastErrorCode = ERROR_CODES.AI_UNAVAILABLE;
+      lastErrorDetail = `MODEL_HTTP_${response.status}`;
+      lastErrorRetryable = false;
       await incrementStat(env, today, `model_fail:${modelId}`);
       break;
     }
   }
 
-  throw { status: lastErrorStatus, code: lastErrorCode };
+  throw {
+    status: lastErrorStatus,
+    code: lastErrorCode,
+    detail: lastErrorDetail,
+    retryable: lastErrorRetryable,
+  };
 }
 
 async function extractWithRecovery(
@@ -477,7 +628,7 @@ async function extractWithRecovery(
   try {
     const result = await callGeminiWithFallback(env, systemInstruction, parts, today, false, preferredModel);
     if (!result.payload || typeof result.payload !== "object" || Array.isArray(result.payload)) {
-      throw { status: 502, code: "INVALID_MODEL_JSON" };
+      throw { status: 503, code: ERROR_CODES.AI_UNAVAILABLE, detail: "INVALID_MODEL_JSON", retryable: true };
     }
     return {
       modelUsed: result.modelUsed,
@@ -485,8 +636,8 @@ async function extractWithRecovery(
       partialReview: false,
     };
   } catch (error) {
-    const code = (error as { code?: string })?.code;
-    if (code !== "MAX_TOKENS" && code !== "INVALID_MODEL_JSON") throw error;
+    const errObj = error as { code?: string; detail?: string };
+    if (errObj?.detail !== "MAX_TOKENS" && errObj?.detail !== "INVALID_MODEL_JSON") throw error;
 
     const textParts = parts.filter((part) => !("inlineData" in part));
     const slices: Array<{
@@ -561,8 +712,27 @@ async function extractWithRecovery(
   }
 }
 
+function passesRoutineValidator(payload: Record<string, unknown>, todayIso?: string): boolean {
+  try {
+    const raw = payload as unknown as RawExtractedRoutine;
+    if (!raw || raw.documentType === "not_a_routine") return false;
+    const report = validateExtractedRoutine(raw, 50, { todayIso });
+    return report.entries.length > 0 && !report.isPhotoUnclear && report.blockingCount === 0;
+  } catch {
+    return false;
+  }
+}
+
+function scheduleBackground(ctx: ExecutionContextLike | undefined, promise: Promise<unknown>): void {
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(promise);
+  } else {
+    void promise;
+  }
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContextLike): Promise<Response> {
     const url = new URL(request.url);
     const corsHeaders = buildCorsHeaders(request, env);
 
@@ -591,7 +761,7 @@ export default {
       const bearer = request.headers.get("Authorization")?.replace(/^Bearer\s+/i, "").trim() ?? "";
       const token = bearer || (request.headers.get("X-Admin-Token") ?? "").trim();
       if (!env.ADMIN_TOKEN || !constantTimeEquals(token, env.ADMIN_TOKEN)) {
-        return jsonResponse({ error: "UNAUTHORIZED_ADMIN" }, 401, corsHeaders);
+        return errorJsonResponse("UNAUTHORIZED_ADMIN", 401, false, "Admin token required.", corsHeaders);
       }
 
       const dateParam = url.searchParams.get("date");
@@ -637,32 +807,44 @@ export default {
     }
 
     if (request.method !== "POST") {
-      return jsonResponse({ error: "METHOD_NOT_ALLOWED" }, 405, corsHeaders);
+      return errorJsonResponse("METHOD_NOT_ALLOWED", 405, false, "Method not allowed.", corsHeaders);
     }
 
     if (env.DISABLE_AI === "true") {
-      return jsonResponse(
-        {
-          error: "AI_DISABLED",
-          message: "Online AI scanning is paused. Use offline scanning or manual entry.",
-          fallbackRecommended: true,
-        },
+      return errorJsonResponse(
+        ERROR_CODES.AI_DISABLED,
         503,
-        corsHeaders
+        false,
+        "Online AI scanning is paused. Use offline scanning or manual entry.",
+        corsHeaders,
+        { fallbackRecommended: true }
       );
     }
 
     if (!isAuthorizedClient(request, env)) {
-      return jsonResponse({ error: "UNAUTHORIZED_APP_CLIENT" }, 401, corsHeaders);
+      return errorJsonResponse(
+        "UNAUTHORIZED_APP_CLIENT",
+        401,
+        false,
+        "Unauthorized app client.",
+        corsHeaders
+      );
     }
 
     if (!env.GEMINI_API_KEY) {
-      return jsonResponse({ error: "PROXY_NOT_CONFIGURED", fallbackRecommended: true }, 503, corsHeaders);
+      return errorJsonResponse(
+        ERROR_CODES.AI_UNAVAILABLE,
+        503,
+        false,
+        "Online AI scanning is not configured on this server. Add classes manually or import a CR link.",
+        corsHeaders,
+        { fallbackRecommended: true }
+      );
     }
 
     const contentLength = Number(request.headers.get("Content-Length") ?? "0");
     if (contentLength > MODEL_CONFIG.maxPayloadBytes) {
-      return jsonResponse({ error: "PAYLOAD_TOO_LARGE" }, 413, corsHeaders);
+      return errorJsonResponse("PAYLOAD_TOO_LARGE", 413, false, "Upload exceeds 12 MB limit.", corsHeaders);
     }
 
     const utcToday = new Date().toISOString().slice(0, 10);
@@ -671,49 +853,101 @@ export default {
     try {
       const rawText = await request.text();
       if (rawText.length > MODEL_CONFIG.maxPayloadBytes) {
-        return jsonResponse({ error: "PAYLOAD_TOO_LARGE" }, 413, corsHeaders);
+        return errorJsonResponse("PAYLOAD_TOO_LARGE", 413, false, "Upload exceeds 12 MB limit.", corsHeaders);
       }
 
-      const body = JSON.parse(rawText) as {
+      let body: {
         images?: Array<{ mimeType: string; base64: string; pageIndex?: number }>;
+        imageHash?: string;
         today?: string;
         routineTypeHint?: "auto" | "weekly" | "exam";
+        scanHints?: ScanUserHints | null;
         previousJson?: unknown;
       };
+      try {
+        body = JSON.parse(rawText);
+      } catch {
+        return errorJsonResponse("INVALID_REQUEST_JSON", 400, false, "Invalid JSON request body.", corsHeaders);
+      }
+      const scanHints = normalizeScanHints(body.scanHints);
 
       const images = body.images ?? [];
       if (!Array.isArray(images) || images.length === 0 || images.length > MODEL_CONFIG.maxImagesPerRequest) {
-        return jsonResponse({ error: "INVALID_IMAGE_COUNT" }, 400, corsHeaders);
+        return errorJsonResponse("INVALID_IMAGE_COUNT", 400, false, "Please upload 1 to 4 routine pages.", corsHeaders);
       }
 
       for (const img of images) {
         const mime = (img.mimeType || "image/jpeg").toLowerCase();
         if (!ALLOWED_MIME_TYPES.has(mime)) {
-          return jsonResponse({ error: "UNSUPPORTED_MIME_TYPE" }, 400, corsHeaders);
+          return errorJsonResponse("UNSUPPORTED_MIME_TYPE", 400, false, "Only JPG, PNG, WebP, or PDF files are supported.", corsHeaders);
         }
       }
 
-      const today =
+      const promptToday =
         typeof body.today === "string" && /^\d{4}-\d{2}-\d{2}$/.test(body.today)
           ? body.today
           : utcToday;
 
-      const isVerify = url.pathname === "/v1/verify-routine" && Boolean(body.previousJson);
-      const cacheKey = await sha256Hex(
-        JSON.stringify({
-          mode: isVerify ? "verify" : "extract",
-          hint: body.routineTypeHint ?? "auto",
-          images: images.map((i) => `${i.mimeType}:${i.base64}`),
-          prev: isVerify ? body.previousJson : null,
-        })
+      const configuredModels = resolveConfiguredModels(env);
+      const cacheVersion = await computeSpecCacheVersion({
+        extractionPrompt: EXTRACTION_PROMPT,
+        verificationPrompt: VERIFICATION_PROMPT,
+        schema: RESPONSE_SCHEMA,
+        models: [configuredModels.call1, configuredModels.call2],
+        knowledgeModules: { core: BD_CORE_KNOWLEDGE, modules: BD_TYPE_MODULES },
+      });
+
+      const clientImageHash =
+        typeof body.imageHash === "string" && /^[a-f0-9]{16,128}$/i.test(body.imageHash.trim())
+          ? body.imageHash.trim().toLowerCase()
+          : "";
+      const imageHash =
+        clientImageHash ||
+        (await hashOrderedFileHashes(
+          await Promise.all(images.map((i) => sha256HexFromString(`${i.mimeType}:${i.base64}`)))
+        ));
+      const hintsHash = await computeHintsHash(
+        scanHints as Record<string, string | undefined> | null,
+        body.routineTypeHint
       );
 
-      const cachedRaw = await storeGet(env, `result:${cacheKey}`);
+      const isVerify = url.pathname === "/v1/verify-routine" && Boolean(body.previousJson);
+      const cacheKey = isVerify
+        ? buildRoutineCacheKey(
+            cacheVersion,
+            `verify:${await sha256HexFromString(JSON.stringify({ imageHash, prev: body.previousJson }))}`,
+            hintsHash
+          )
+        : buildRoutineCacheKey(cacheVersion, imageHash, hintsHash);
+
+      const cachedRaw = await storeGet(env, cacheKey);
       if (cachedRaw) {
-        return new Response(cachedRaw, {
-          status: 200,
-          headers: { "Content-Type": "application/json", "X-ClassBell-Cache": "HIT", ...corsHeaders },
-        });
+        try {
+          const cachedParsed = JSON.parse(cachedRaw) as Record<string, unknown>;
+          const verifyAllowed = isVerify ? false : await isCall2Allowed(env, utcToday);
+          return jsonResponse(
+            { ...cachedParsed, cached: true, verifyAllowed },
+            200,
+            { "X-ClassBell-Cache": "HIT", ...corsHeaders }
+          );
+        } catch {
+          // Corrupted cache entry; fall through to live analysis
+        }
+      }
+
+      if (isVerify && !(await isCall2Allowed(env, utcToday))) {
+        return jsonResponse(
+          {
+            modelUsed: null,
+            result: null,
+            skipped: true,
+            reason: "GLOBAL_CAP_THRESHOLD",
+            verifyAllowed: false,
+            cached: false,
+          },
+          200,
+          corsHeaders
+        );
       }
 
       const installId = (request.headers.get("X-Install-Id") ?? "").trim();
@@ -723,42 +957,45 @@ export default {
       if (inFlightKey && (env.CLASSBELL_CACHE || env.CLASSBELL_DB)) {
         const active = await storeGet(env, inFlightKey);
         if (active) {
-          return jsonResponse(
-            {
-              error: "ANALYSIS_IN_FLIGHT",
-              message: "Another analysis is already running on this device. Please wait.",
-              fallbackRecommended: false,
-            },
+          return errorJsonResponse(
+            ERROR_CODES.RATE_LIMITED,
             429,
-            corsHeaders
+            true,
+            "Another analysis is already running on this device. Please wait.",
+            corsHeaders,
+            { fallbackRecommended: false }
           );
         }
         await storePut(env, inFlightKey, "1", 60);
       }
 
       try {
-        const quota = await checkAndIncrementDailyQuota(env, installId, clientIp, today);
+        const quota = await checkAndIncrementDailyQuota(env, installId, clientIp, utcToday);
         if (!quota.allowed) {
-          await incrementStat(env, today, "rate_429");
-          return jsonResponse(
-            {
-              error: quota.code ?? "DAILY_LIMIT_REACHED",
-              message: quota.reason,
-              fallbackRecommended: true,
-            },
+          await incrementStat(env, utcToday, "rate_429");
+          const resetAt = computeNextUtcMidnightIso();
+          const retryAfterSec = Math.max(60, Math.ceil((Date.parse(resetAt) - Date.now()) / 1000));
+          return errorJsonResponse(
+            quota.code ?? ERROR_CODES.DAILY_CAP_REACHED,
             429,
-            corsHeaders
+            false,
+            quota.reason,
+            { ...corsHeaders, "Retry-After": String(retryAfterSec) },
+            { fallbackRecommended: true, resetAt }
           );
         }
 
-        await incrementStat(env, today, "analyses");
-        await incrementStat(env, today, isVerify ? "call2" : "call1");
+        await incrementStat(env, utcToday, "analyses");
+        await incrementStat(env, utcToday, isVerify ? "call2" : "call1");
         statRecordedAnalysis = true;
 
-        const systemInstruction = (isVerify ? VERIFICATION_PROMPT : EXTRACTION_PROMPT).replace(
-          "{TODAY}",
-          today
-        );
+        const systemInstruction = isVerify
+          ? VERIFICATION_PROMPT.replace("{TODAY}", promptToday)
+          : composeExtractionPrompt(EXTRACTION_PROMPT, {
+              today: promptToday,
+              hints: scanHints,
+              routineTypeHint: body.routineTypeHint ?? "auto",
+            });
 
         const parts: Array<Record<string, unknown>> = [];
         images.forEach((img, idx) => {
@@ -775,41 +1012,51 @@ export default {
 
         if (isVerify) {
           parts.push({
-            text: `Today is ${today}. Call-1 extracted JSON to verify independently:\n${JSON.stringify(body.previousJson)}`,
+            text: `Today is ${promptToday}. Call-1 extracted JSON to verify independently:\n${JSON.stringify(body.previousJson)}`,
           });
         } else {
           const hintText =
             body.routineTypeHint && body.routineTypeHint !== "auto"
-              ? `Today is ${today}. User hint: this is likely a ${body.routineTypeHint} routine. Extract all entries following the schema.`
-              : `Today is ${today}. Extract all classes, labs, exams, or seat-plan sessions from these routine page(s) following the schema.`;
+              ? `Today is ${promptToday}. User hint: this is likely a ${body.routineTypeHint} routine. Extract all entries following the schema.`
+              : `Today is ${promptToday}. Extract all classes, labs, exams, or seat-plan sessions from these routine page(s) following the schema.`;
           parts.push({ text: hintText });
         }
 
-        const preferredModel = isVerify ? MODEL_CONFIG.roles.call2 : MODEL_CONFIG.roles.call1;
+        const preferredModel = isVerify ? configuredModels.call2 : configuredModels.call1;
         const { modelUsed, payload, partialReview } = await extractWithRecovery(
           env,
           systemInstruction,
           parts,
           images,
           preferredModel,
-          today
+          utcToday
         );
 
-        await incrementStat(env, today, "success");
+        await incrementStat(env, utcToday, "success");
         const entries = Array.isArray(payload.entries) ? (payload.entries as Array<Record<string, unknown>>) : [];
         if (partialReview || entries.some((entry) => entry.needsReview === true || Number(entry.confidence ?? 1) < 0.85)) {
-          await incrementStat(env, today, "flagged");
+          await incrementStat(env, utcToday, "flagged");
         }
 
         // Zero-PII structured operational log
         console.info(JSON.stringify({ event: "analysis_ok", mode: isVerify ? "verify" : "extract", modelUsed, partialReview }));
 
-        const responseJson = JSON.stringify({ modelUsed, result: payload, partialReview });
-        await storePut(env, `result:${cacheKey}`, responseJson, 60 * 60 * 24 * 7);
-        return jsonResponse({ modelUsed, result: payload, partialReview }, 200, corsHeaders);
+        if (passesRoutineValidator(payload, promptToday)) {
+          const cacheBody = JSON.stringify({ modelUsed, result: payload, partialReview });
+          scheduleBackground(
+            ctx,
+            storePut(env, cacheKey, cacheBody, RESULT_CACHE_TTL_SECONDS, { warnOnFail: true })
+          );
+        }
+        const verifyAllowed = isVerify ? false : await isCall2Allowed(env, utcToday, quota.globalUsage);
+        return jsonResponse(
+          { modelUsed, result: payload, partialReview, cached: false, verifyAllowed },
+          200,
+          corsHeaders
+        );
       } catch (innerErr: unknown) {
         if (statRecordedAnalysis) {
-          await incrementStat(env, today, "failures");
+          await incrementStat(env, utcToday, "failures");
         }
         throw innerErr;
       } finally {
@@ -818,19 +1065,31 @@ export default {
         }
       }
     } catch (err: unknown) {
-      const e = err as { status?: number; code?: string };
-      console.error(JSON.stringify({ event: "analysis_err", status: e?.status ?? 502, code: e?.code ?? "ANALYSIS_UNAVAILABLE" }));
-      return jsonResponse(
+      const e = err as { status?: number; code?: string; detail?: string; retryable?: boolean };
+      const status = typeof e?.status === "number" && e.status >= 400 && e.status <= 599 ? e.status : 503;
+      const code = e?.code ?? ERROR_CODES.AI_UNAVAILABLE;
+      const retryable = typeof e?.retryable === "boolean" ? e.retryable : status >= 500 || status === 429;
+      console.error(JSON.stringify({ event: "analysis_err", status, code, detail: e?.detail }));
+
+      const message =
+        code === ERROR_CODES.QUOTA_EXHAUSTED
+          ? "Free-tier AI quota is exhausted right now. Try again later or enter classes manually."
+          : code === ERROR_CODES.RATE_LIMITED || status === 429
+          ? "Too many scans right now. Try again shortly or use offline OCR."
+          : code === ERROR_CODES.AI_UNAVAILABLE && !retryable
+          ? "Online AI scanning is unavailable on this server. Offline scanner or manual entry is ready."
+          : "Online reader temporarily busy. Offline scanner or manual entry is ready.";
+
+      return errorJsonResponse(
+        code,
+        status,
+        retryable,
+        message,
+        corsHeaders,
         {
-          error: e?.code ?? "ANALYSIS_UNAVAILABLE",
-          message:
-            e?.status === 429
-              ? "Too many scans right now. Try again shortly or use offline OCR."
-              : "Online reader temporarily busy. Offline scanner or manual entry is ready.",
+          ...(e?.detail ? { detail: e.detail } : {}),
           fallbackRecommended: true,
-        },
-        e?.status === 429 ? 429 : 502,
-        corsHeaders
+        }
       );
     }
   },

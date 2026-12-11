@@ -57,6 +57,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.classbell.bd.alarm.NotificationRenderer
 import com.classbell.bd.data.local.DayCode
+import com.classbell.bd.engine.ExtractedEntryDto
 import com.classbell.bd.engine.ExtractedRoutineDto
 import com.classbell.bd.engine.RoutineValidator
 import com.classbell.bd.engine.ValidatedEntry
@@ -126,6 +127,7 @@ fun ReviewRoutineDialog(
     var certainExpanded by remember { mutableStateOf(false) }
     var fullImagePreviewUri by remember { mutableStateOf<Uri?>(null) }
     var editingIndex by remember { mutableStateOf<Int?>(null) }
+    var addingNewEntry by remember { mutableStateOf(false) }
 
     val filteredIndexed = entries.withIndex().filter { (_, item) ->
         val secOk = selectedSection == null || item.dto.section.isNullOrBlank() || item.dto.section.equals(selectedSection, true)
@@ -165,6 +167,40 @@ fun ReviewRoutineDialog(
                 }
             )
         }
+    }
+
+    if (addingNewEntry) {
+        val blankEntry = remember {
+            ValidatedEntry(
+                dto = ExtractedEntryDto(
+                    kind = "class",
+                    dayOfWeek = "SUN",
+                    startTime = "09:00",
+                    endTime = "10:00",
+                    subjectName = ""
+                ),
+                resolvedDayCode = "SUN",
+                startMinutes = 9 * 60,
+                endMinutes = 10 * 60,
+                timeMissing = false,
+                isBlocking = false,
+                blockingReasons = emptyList(),
+                isBiweekly = false,
+                hasAlternative = false,
+                needsConfirmation = false,
+                fieldDisagreements = emptyList(),
+                needsReview = false,
+                reviewReason = null
+            )
+        }
+        QuickFixEntryDialog(
+            entry = blankEntry,
+            onDismiss = { addingNewEntry = false },
+            onSave = { created ->
+                entries.add(created)
+                addingNewEntry = false
+            }
+        )
     }
 
     Dialog(
@@ -304,6 +340,12 @@ fun ReviewRoutineDialog(
                             }
                             if (report.warnings.isNotEmpty()) {
                                 Text(report.warnings.joinToString("\n"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            }
+                            OutlinedButton(
+                                onClick = { addingNewEntry = true },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(if (banglaDigits) "+ ম্যানুয়ালি ক্লাস যোগ করুন" else "+ Add class manually")
                             }
                         }
                     }

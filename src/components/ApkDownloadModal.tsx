@@ -1,11 +1,12 @@
 import React from "react";
-import { Download, FileArchive, Smartphone, X } from "lucide-react";
+import { Clock, Download, ExternalLink, Smartphone, X } from "lucide-react";
 import type { AppLanguage } from "../types/classbell";
 
 interface ApkDownloadModalProps {
   language: AppLanguage;
   apkAvailable: boolean;
   apkSizeBytes?: number;
+  externalApkUrl?: string;
   onClose: () => void;
 }
 
@@ -13,6 +14,7 @@ export const ApkDownloadModal: React.FC<ApkDownloadModalProps> = ({
   language,
   apkAvailable,
   apkSizeBytes,
+  externalApkUrl,
   onClose,
 }) => {
   const isBn = language === "bn";
@@ -20,6 +22,9 @@ export const ApkDownloadModal: React.FC<ApkDownloadModalProps> = ({
     apkSizeBytes && apkSizeBytes > 0
       ? `${(apkSizeBytes / (1024 * 1024)).toFixed(1)} MB`
       : null;
+
+  const trimmedExternalUrl = externalApkUrl?.trim() || "";
+  const hasDownload = apkAvailable || Boolean(trimmedExternalUrl);
 
   return (
     <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4">
@@ -59,62 +64,47 @@ export const ApkDownloadModal: React.FC<ApkDownloadModalProps> = ({
                 {formattedSize ? ` (${formattedSize})` : ""}
               </a>
             </>
-          ) : (
+          ) : hasDownload ? (
             <>
-              <div className="p-4 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/70 space-y-1.5">
-                <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
-                  {isBn
-                    ? "ওয়েব প্রিভিউ সার্ভারে Android SDK না থাকায় সরাসরি .apk বিল্ড তৈরি নেই"
-                    : "Android SDK / Gradle is not installed in this web preview container"}
-                </p>
-                <p className="text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
-                  {isBn
-                    ? "নিচের বাটন থেকে সম্পূর্ণ Android Studio প্রজেক্ট (.zip) ডাউনলোড করুন। GitHub-এ আপলোড করলে সাথে থাকা GitHub Actions ফাইল স্বয়ংক্রিয়ভাবে ClassBell.apk তৈরি করে দেবে, অথবা Android Studio থেকে Build > Build APK(s) চাপুন।"
-                    : "Download the complete Android project bundle below. Push it to GitHub to auto-build ClassBell.apk via the included GitHub Actions workflow, or open it in Android Studio and click Build > Build APK(s)."}
-                </p>
-              </div>
-
-              <div className="space-y-2 text-xs text-slate-600 dark:text-slate-300">
-                <p className="font-semibold text-slate-800 dark:text-slate-100">
-                  {isBn ? "প্যাকেজে যা যা রয়েছে:" : "Included in the Android package:"}
-                </p>
-                <ul className="space-y-1 pl-4 list-disc">
-                  <li>
-                    {isBn
-                      ? "সম্পূর্ণ Kotlin + Jetpack Compose সোর্স ও Room ডাটাবেস"
-                      : "Full Kotlin + Jetpack Compose app, Room offline database & WorkManager alarms"}
-                  </li>
-                  <li>
-                    {isBn
-                      ? "প্রি-কনফিগার করা প্রক্সি URL ও বাংলা ফন্ট সাপোর্ট"
-                      : "Pre-configured proxy endpoint & automatic GitHub Actions APK workflow"}
-                  </li>
-                  <li>
-                    {isBn
-                      ? "নিজে হোস্ট করলে public/ClassBell.apk ফাইলে রাখলেই এই বাটন সরাসরি .apk দেবে"
-                      : "Once built, placing ClassBell.apk in public/ClassBell.apk serves it directly from this button"}
-                  </li>
-                </ul>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <a
-                  href="/download.html"
-                  className="w-full h-12 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
-                >
-                  <Download className="w-4 h-4" />
-                  {isBn ? "APK ডাউনলোড পেজ" : "APK Download Page"}
-                </a>
-                <a
-                  href="/api/android-zip"
-                  download="ClassBell-Android-Project.zip"
-                  className="w-full h-12 rounded-2xl border border-slate-200 dark:border-slate-700 hover:border-blue-500 text-slate-900 dark:text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
-                >
-                  <FileArchive className="w-4 h-4" />
-                  {isBn ? "সোর্স (.zip)" : "Source (.zip)"}
-                </a>
-              </div>
+              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                {isBn
+                  ? "অ্যান্ড্রয়েড ফোনে নির্ভরযোগ্য ব্যাকগ্রাউন্ড অ্যালার্ম, স্ক্রিন-অফ সতর্কতা এবং হোম উইজেটের জন্য সর্বশেষ ClassBell.apk ডাউনলোড করুন।"
+                  : "Download the latest ClassBell.apk release for reliable background alarms, screen-off alerts, and the home screen widget."}
+              </p>
+              <a
+                href={trimmedExternalUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full h-12 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-sm font-bold flex items-center justify-center gap-2 transition-colors"
+              >
+                <Download className="w-4 h-4" />
+                {isBn ? "ClassBell.apk ডাউনলোড করুন" : "Download ClassBell.apk"}
+                <ExternalLink className="w-4 h-4 opacity-80" />
+              </a>
             </>
+          ) : (
+            <div className="space-y-4 text-center py-2">
+              <div className="w-12 h-12 mx-auto rounded-2xl bg-blue-50 dark:bg-blue-950/60 border border-blue-200 dark:border-blue-800 flex items-center justify-center">
+                <Clock className="w-6 h-6 text-blue-600 dark:text-blue-400" />
+              </div>
+              <div className="space-y-1.5">
+                <p className="text-base font-bold text-slate-900 dark:text-white">
+                  {isBn ? "Android অ্যাপ শীঘ্রই আসছে" : "Android app coming soon"}
+                </p>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed max-w-sm mx-auto">
+                  {isBn
+                    ? "রিলিজ APK প্রস্তুত হলে এখান থেকেই সরাসরি ডাউনলোড করা যাবে। আপাতত ব্রাউজার ট্যাব ও PWA মোডে সব সুবিধা ব্যবহার করতে পারবেন।"
+                    : "The signed release APK will appear here as soon as it is published. Until then, you can continue using ClassBell right here in your browser or install it as a PWA."}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                className="w-full h-11 rounded-2xl bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 dark:hover:bg-slate-700 text-white text-sm font-bold transition-colors"
+              >
+                {isBn ? "ঠিক আছে" : "Got it"}
+              </button>
+            </div>
           )}
         </div>
       </div>

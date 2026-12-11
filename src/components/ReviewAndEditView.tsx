@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Download,
   HelpCircle,
   Image as ImageIcon,
   Plus,
@@ -26,9 +27,18 @@ import type {
   PendingReviewState,
   Routine,
 } from "../types/classbell";
-import { DAY_LABELS, DAYS_ORDER, formatDigits, formatRange, STRINGS } from "../utils/i18n";
+import {
+  DAY_LABELS,
+  DAYS_ORDER,
+  formatDigits,
+  formatRange,
+  normalizeBanglaDigits,
+  STRINGS,
+} from "../utils/i18n";
 import {
   computeRoutineAnalysis,
+  getDateIsoInTimeZone,
+  getDatePartsInTimeZone,
   jsDayToDayCode,
   matchesSectionAndGroup,
 } from "../utils/routineEngine";
@@ -37,6 +47,7 @@ interface ReviewViewProps {
   review: PendingReviewState;
   language: AppLanguage;
   banglaDigits: boolean;
+  timeZone?: string;
   onUpdateReview: (next: PendingReviewState) => void;
   onConfirmSave: () => void;
   onCancel: () => void;
@@ -44,7 +55,8 @@ interface ReviewViewProps {
 }
 
 function parse12hToMinutes(timeStr: string): number | null {
-  const m = timeStr.trim().match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
+  const normalized = normalizeBanglaDigits(timeStr).trim();
+  const m = normalized.match(/(\d{1,2}):(\d{2})\s*(AM|PM)?/i);
   if (!m) return null;
   let h = Number(m[1]);
   const mins = Number(m[2]);
@@ -54,10 +66,44 @@ function parse12hToMinutes(timeStr: string): number | null {
   return h * 60 + mins;
 }
 
+function minutesToHhmm24(mins: number): string {
+  const h = Math.floor(Math.max(0, mins) / 60) % 24;
+  const m = Math.max(0, mins) % 60;
+  return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+}
+
+function buildSanitizedEvalExpectedJson(review: PendingReviewState, entries: ClassEntry[]): string {
+  const payload = {
+    schemaVersion: 1,
+    institutionType: review.institutionType ?? review.scanHints?.institutionType ?? "other",
+    documentType: review.documentType ?? (review.type === "exam" ? "exam_routine" : "weekly_class_routine"),
+    routineTypeHint: review.type,
+    ...(review.scanHints ? { scanHints: review.scanHints } : {}),
+    ...(review.ramadanDateRange ? { ramadanDateRange: review.ramadanDateRange } : {}),
+    entries: entries.map((e) => ({
+      kind: e.kind,
+      dayOfWeek: e.dayOfWeek ?? null,
+      date: e.date ?? null,
+      startTime: e.timeMissing ? null : minutesToHhmm24(e.startMinutes),
+      endTime: e.timeMissing ? null : minutesToHhmm24(e.endMinutes),
+      subjectName: e.subjectName || null,
+      subjectCode: e.subjectCode || null,
+      room: e.room || null,
+      section: e.section || null,
+      groupTag: e.groupTag || null,
+      shift: e.shift || null,
+      stream: e.stream || null,
+      // Explicitly omit student names, roll numbers, and seatInfo for privacy
+    })),
+  };
+  return JSON.stringify(payload, null, 2);
+}
+
 export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
   review,
   language,
   banglaDigits,
+  timeZone,
   onUpdateReview,
   onConfirmSave,
   onCancel,
@@ -123,12 +169,14 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
 
   const preview7Days = useMemo(() => {
     const items: Array<{ dateIso: string; dayCode: DayCode; entry: ClassEntry }> = [];
-    const now = new Date();
+    const nowParts = getDatePartsInTimeZone(new Date(), timeZone);
     for (let offset = 0; offset < 7; offset++) {
-      const d = new Date(now);
-      d.setDate(now.getDate() + offset);
-      const dateIso = d.toISOString().slice(0, 10);
-      const dayCode = jsDayToDayCode(d.getDay());
+      const cal = new Date(Date.UTC(nowParts.year, nowParts.month - 1, nowParts.day + offset));
+      const cy = cal.getUTCFullYear();
+      const cm = cal.getUTCMonth() + 1;
+      const cd = cal.getUTCDate();
+      const dateIso = `${String(cy).padStart(4, "0")}-${String(cm).padStart(2, "0")}-${String(cd).padStart(2, "0")}`;
+      const dayCode = jsDayToDayCode(cal.getUTCDay());
       const matches = visibleEntries
         .filter((e) =>
           e.enabled &&
@@ -142,7 +190,7 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
       }
     }
     return items.slice(0, 20);
-  }, [visibleEntries]);
+  }, [visibleEntries, timeZone]);
 
   const activeDaysCount =
     review.type === "exam"
@@ -175,11 +223,54 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
               needsReview: false,
               needsConfirmation: false,
               reviewReason: null,
+              flags: (e.flags ?? []).filter((f) => f.severity === "info"),
               groupTag: chosenGroup ?? e.groupTag,
             }
           : e
       ),
     });
+  };
+
+  const handleApplySuggestedEndMinutes = (entryId: string, suggestedEndMinutes: number) => {
+    onUpdateReview({
+      ...review,
+      entries: review.entries.map((e) => {
+        if (e.id !== entryId) return e;
+        const remainingFlags = (e.flags ?? []).filter(
+          (f) => f.code !== "END_BEFORE_START_PM_FIX" && f.code !== "END_BEFORE_START"
+        );
+        const stillHasRed = remainingFlags.some((f) => f.severity === "red");
+        const stillHasAmber = remainingFlags.some((f) => f.severity === "amber");
+        return {
+          ...e,
+          endMinutes: suggestedEndMinutes,
+          flags: remainingFlags,
+          isBlocking: stillHasRed,
+          blockingReasons: stillHasRed ? e.blockingReasons : [],
+          needsReview: stillHasRed || stillHasAmber || Boolean(e.needsConfirmation),
+          reviewReason: remainingFlags
+            .filter((f) => f.severity !== "info")
+            .map((f) => f.reasonEn)
+            .join("; ") || null,
+        };
+      }),
+    });
+  };
+
+  const handleExportEvalJson = () => {
+    const json = buildSanitizedEvalExpectedJson(review, visibleEntries);
+    const slug = (review.title || "routine")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 40) || "routine";
+    const blob = new Blob([json], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${slug}.expected.json`;
+    link.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const handlePickDisagreementValue = (
@@ -344,6 +435,15 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
         {review.usedFallbackNotice && (
           <div className="p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800/60 text-xs text-amber-900 dark:text-amber-200">
             {review.usedFallbackNotice}
+          </div>
+        )}
+
+        {review.ramadanDateRange && (
+          <div className="p-3.5 rounded-2xl bg-blue-50 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/60 text-xs text-blue-900 dark:text-blue-200">
+            <span className="font-bold">
+              {language === "bn" ? "রমজানের বিশেষ সময়সূচি: " : "Ramadan schedule period: "}
+            </span>
+            <span>{review.ramadanDateRange}</span>
           </div>
         )}
 
@@ -668,6 +768,7 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
                         setShowPhoto(true);
                       }}
                       onPickDisagreement={handlePickDisagreementValue}
+                      onApplySuggestedEnd={handleApplySuggestedEndMinutes}
                       onKeepAmbiguous={() => handleResolveAmbiguousKeep(entry.id)}
                       onDropAmbiguous={() => handleDeleteEntry(entry.id)}
                       onClick={() => {
@@ -707,6 +808,7 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
                         setShowPhoto(true);
                       }}
                       onPickDisagreement={handlePickDisagreementValue}
+                      onApplySuggestedEnd={handleApplySuggestedEndMinutes}
                       onKeepAmbiguous={() => handleResolveAmbiguousKeep(entry.id)}
                       onDropAmbiguous={() => handleDeleteEntry(entry.id)}
                       onClick={() => {
@@ -897,35 +999,47 @@ export const ReviewGridScreen: React.FC<ReviewViewProps> = ({
               <Share2 className="w-5 h-5 text-blue-600 dark:text-blue-400 shrink-0" />
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setIsAddingNew(true);
-                setEditingEntry({
-                  id: `manual-${Date.now()}`,
-                  routineId: "pending",
-                  kind: review.type === "exam" ? "exam" : "class",
-                  subjectName: "",
-                  subjectCode: "",
-                  teacher: "",
-                  room: "",
-                  building: "",
-                  section: review.selectedSections[0] ?? "",
-                  dayOfWeek: review.type === "weekly" ? "SUN" : null,
-                  date: review.type === "exam" ? new Date().toISOString().slice(0, 10) : null,
-                  startMinutes: 9 * 60,
-                  endMinutes: 10 * 60,
-                  colorSeed: visibleEntries.length % 6,
-                  enabled: true,
-                  needsReview: false,
-                  confidence: 1,
-                });
-              }}
-              className="w-full py-3 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold flex items-center justify-center gap-1.5 hover:border-blue-500 hover:text-blue-600 transition-colors"
-            >
-              <Plus className="w-4 h-4" />
-              {t.addMissingClass}
-            </button>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setIsAddingNew(true);
+                  setEditingEntry({
+                    id: `manual-${Date.now()}`,
+                    routineId: "pending",
+                    kind: review.type === "exam" ? "exam" : "class",
+                    subjectName: "",
+                    subjectCode: "",
+                    teacher: "",
+                    room: "",
+                    building: "",
+                    section: review.selectedSections[0] ?? "",
+                    dayOfWeek: review.type === "weekly" ? "SUN" : null,
+                    date: review.type === "exam" ? getDateIsoInTimeZone(new Date(), timeZone) : null,
+                    startMinutes: 9 * 60,
+                    endMinutes: 10 * 60,
+                    colorSeed: visibleEntries.length % 6,
+                    enabled: true,
+                    needsReview: false,
+                    confidence: 1,
+                  });
+                }}
+                className="w-full py-3 rounded-2xl border border-dashed border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-300 text-xs font-semibold flex items-center justify-center gap-1.5 hover:border-blue-500 hover:text-blue-600 transition-colors"
+              >
+                <Plus className="w-4 h-4" />
+                {t.addMissingClass}
+              </button>
+
+              <button
+                type="button"
+                disabled={visibleEntries.length === 0}
+                onClick={handleExportEvalJson}
+                className="w-full py-3 rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 disabled:opacity-40 text-slate-700 dark:text-slate-300 text-xs font-semibold flex items-center justify-center gap-1.5 hover:border-blue-500 hover:text-blue-600 transition-colors"
+              >
+                <Download className="w-4 h-4" />
+                {language === "bn" ? "ইভ্যাল JSON এক্সপোর্ট (নাম ছাড়া)" : "Export Eval JSON (no PII)"}
+              </button>
+            </div>
           </div>
 
           {/* Original Photo Zoom Panel */}
@@ -1135,6 +1249,7 @@ const ReviewCard: React.FC<{
   banglaDigits: boolean;
   onOpenFullPhoto?: () => void;
   onPickDisagreement?: (entryId: string, d: FieldDisagreement, choice: "read1" | "read2") => void;
+  onApplySuggestedEnd?: (entryId: string, suggestedEndMinutes: number) => void;
   onKeepAmbiguous?: () => void;
   onDropAmbiguous?: () => void;
   onClick: () => void;
@@ -1146,6 +1261,7 @@ const ReviewCard: React.FC<{
   banglaDigits,
   onOpenFullPhoto,
   onPickDisagreement,
+  onApplySuggestedEnd,
   onKeepAmbiguous,
   onDropAmbiguous,
   onClick,
@@ -1156,6 +1272,10 @@ const ReviewCard: React.FC<{
       : tier === "amber"
       ? "bg-white dark:bg-slate-900 border-amber-300 dark:border-amber-700"
       : "bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 hover:border-blue-400";
+
+  const actionableFlags = (entry.flags ?? []).filter((f) => f.severity === "red" || f.severity === "amber");
+  const infoFlags = (entry.flags ?? []).filter((f) => f.severity === "info");
+  const suggestedPmFlag = actionableFlags.find((f) => typeof f.suggestedEndMinutes === "number");
 
   return (
     <div className={`w-full text-left p-3 rounded-2xl border transition-colors ${cardColors}`}>
@@ -1196,7 +1316,22 @@ const ReviewCard: React.FC<{
                 {entry.alternatives?.length ? `: ${entry.alternatives.join(", ")}` : ""}
               </p>
             )}
-            {tier !== "certain" && entry.reviewReason && (
+            {tier !== "certain" && actionableFlags.length > 0 ? (
+              <ul className="mt-1 space-y-0.5">
+                {actionableFlags.map((f, idx) => (
+                  <li
+                    key={`${f.code}-${idx}`}
+                    className={`text-[11px] font-medium leading-snug ${
+                      f.severity === "red"
+                        ? "text-rose-700 dark:text-rose-400"
+                        : "text-amber-800 dark:text-amber-300"
+                    }`}
+                  >
+                    • {language === "bn" ? f.reasonBn : f.reasonEn}
+                  </li>
+                ))}
+              </ul>
+            ) : tier !== "certain" && entry.reviewReason ? (
               <p
                 className={`mt-1 text-[11px] font-medium ${
                   tier === "blocking"
@@ -1205,6 +1340,11 @@ const ReviewCard: React.FC<{
                 }`}
               >
                 {entry.reviewReason}
+              </p>
+            ) : null}
+            {infoFlags.length > 0 && (
+              <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                {infoFlags.map((f) => (language === "bn" ? f.reasonBn : f.reasonEn)).join(" · ")}
               </p>
             )}
           </div>
@@ -1215,6 +1355,23 @@ const ReviewCard: React.FC<{
           )}
         </div>
       </button>
+
+      {/* 1-tap PM end-time fix when Rule 3 detects +12h PM correction */}
+      {suggestedPmFlag &&
+        typeof suggestedPmFlag.suggestedEndMinutes === "number" &&
+        onApplySuggestedEnd && (
+          <div className="mt-2 pt-2 border-t border-amber-200/80 dark:border-amber-800/60">
+            <button
+              type="button"
+              onClick={() => onApplySuggestedEnd(entry.id, suggestedPmFlag.suggestedEndMinutes!)}
+              className="w-full min-h-[38px] py-1.5 px-3 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold transition-colors"
+            >
+              {language === "bn"
+                ? `সংশোধন প্রয়োগ করুন (${formatRange(entry.startMinutes, suggestedPmFlag.suggestedEndMinutes, language, banglaDigits)})`
+                : `Apply PM fix (${formatRange(entry.startMinutes, suggestedPmFlag.suggestedEndMinutes, language, banglaDigits)})`}
+            </button>
+          </div>
+        )}
 
       {/* Source crop preview for flagged entries when box_2d is present */}
       {tier !== "certain" && photoUrl && entry.box2d && entry.box2d.length === 4 && (
@@ -1420,9 +1577,9 @@ export const ClassEditSheet: React.FC<ClassEditSheetProps> = ({
                 onChange={(e) => setForm({ ...form, kind: e.target.value as EntryKind })}
                 className="mt-1 w-full h-10 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-white"
               >
-                <option value="class">Class</option>
-                <option value="lab">Lab</option>
-                <option value="exam">Exam</option>
+                <option value="class">{language === "bn" ? "ক্লাস" : "Class"}</option>
+                <option value="lab">{language === "bn" ? "ল্যাব" : "Lab"}</option>
+                <option value="exam">{language === "bn" ? "পরীক্ষা" : "Exam"}</option>
               </select>
             </div>
           </div>
@@ -1565,7 +1722,9 @@ export const ClassEditSheet: React.FC<ClassEditSheetProps> = ({
 
           {form.sourceText && (
             <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
-              <span className="text-[10px] font-semibold text-slate-500">Original cell text:</span>
+              <span className="text-[10px] font-semibold text-slate-500">
+                {language === "bn" ? "মূল ঘরের লেখা:" : "Original cell text:"}
+              </span>
               <p className="font-mono text-[11px] text-slate-700 dark:text-slate-300 mt-0.5">{form.sourceText}</p>
             </div>
           )}

@@ -16,7 +16,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AnalysisCacheEntity::class,
         PendingOfflineJobEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class ClassBellDatabase : RoomDatabase() {
@@ -47,6 +47,14 @@ abstract class ClassBellDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    "ALTER TABLE pending_offline_jobs ADD COLUMN smallImageConfirmed INTEGER NOT NULL DEFAULT 0"
+                )
+            }
+        }
+
         fun getInstance(context: Context): ClassBellDatabase {
             return INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
@@ -54,7 +62,7 @@ abstract class ClassBellDatabase : RoomDatabase() {
                     ClassBellDatabase::class.java,
                     "classbell.db"
                 )
-                    .addMigrations(MIGRATION_1_2)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
                     .build()
                     .also { INSTANCE = it }
             }

@@ -29,6 +29,9 @@ const SECRET_PATTERNS = [
   { name: "Private Key PEM", regex: /-----BEGIN (?:RSA |EC |DSA )?PRIVATE KEY-----/g },
   { name: "GitHub Token", regex: /\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{20,}/g },
   { name: "Cloudflare / Bearer Token literal", regex: /\bsk-[A-Za-z0-9]{20,}\b/g },
+];
+
+const SOURCE_ONLY_PATTERNS = [
   { name: "Personal workers.dev URL", regex: /sid211136\.workers\.dev/g },
 ];
 
@@ -65,9 +68,9 @@ function walk(dir) {
     const stat = fs.statSync(full);
     if (stat.size > 1_000_000) continue;
     const content = fs.readFileSync(full, "utf8");
-    for (const pat of SECRET_PATTERNS) {
+    for (const pat of [...SECRET_PATTERNS, ...SOURCE_ONLY_PATTERNS]) {
       if (rel === "scripts/preflight-check.mjs") continue;
-      if (rel === "firebase-applet-config.json" && pat.name.startsWith("Google API Key")) continue;
+      pat.regex.lastIndex = 0;
       if (pat.regex.test(content)) {
         findings.push(`${pat.name} detected in ${rel}`);
       }
@@ -77,10 +80,33 @@ function walk(dir) {
 
 walk(ROOT);
 
-// Verify tests/real-world cannot enter dist/
-const distRealWorld = path.join(ROOT, "dist", "tests", "real-world");
+// Verify tests/real-world cannot enter dist/ and no API keys leaked into dist/
+const distDir = path.join(ROOT, "dist");
+const distRealWorld = path.join(distDir, "tests", "real-world");
 if (fs.existsSync(distRealWorld)) {
   findings.push("tests/real-world was copied into dist/ production bundle!");
+}
+if (fs.existsSync(distDir)) {
+  const scanDist = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        scanDist(full);
+        continue;
+      }
+      const ext = path.extname(entry.name).toLowerCase();
+      if (![".js", ".mjs", ".cjs", ".html", ".json", ".css"].includes(ext)) continue;
+      const rel = path.relative(ROOT, full).replace(/\\/g, "/");
+      const content = fs.readFileSync(full, "utf8");
+      for (const pat of SECRET_PATTERNS) {
+        pat.regex.lastIndex = 0;
+        if (pat.regex.test(content)) {
+          findings.push(`${pat.name} leaked in built bundle ${rel}`);
+        }
+      }
+    }
+  };
+  scanDist(distDir);
 }
 
 // Verify build.gradle.kts does not bake default secret/URL

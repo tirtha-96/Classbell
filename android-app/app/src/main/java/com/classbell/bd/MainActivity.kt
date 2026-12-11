@@ -22,12 +22,15 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
@@ -89,6 +92,8 @@ import com.classbell.bd.data.local.RoutineEntity
 import com.classbell.bd.data.local.RoutineType
 import com.classbell.bd.data.local.SkippedOccurrenceEntity
 import com.classbell.bd.data.samples.SampleRoutines
+import com.classbell.bd.data.settings.KeyTestResult
+import com.classbell.bd.data.settings.SecureApiKeyStore
 import com.classbell.bd.data.share.BackupManager
 import com.classbell.bd.data.share.QrCodeBitmapGenerator
 import com.classbell.bd.data.share.RoutineShareCodec
@@ -98,8 +103,10 @@ import com.classbell.bd.data.update.UpdateChecker
 import com.classbell.bd.data.update.UpdateDownloadResult
 import com.classbell.bd.engine.AnalysisOutcome
 import com.classbell.bd.engine.ExtractedRoutineDto
+import com.classbell.bd.engine.ImagePreprocessor
 import com.classbell.bd.engine.OfflineRoutineQueueWorker
 import com.classbell.bd.engine.RoutineTypeHint
+import com.classbell.bd.engine.RoutineValidator
 import com.classbell.bd.engine.ValidationReport
 import com.classbell.bd.ui.review.ReviewRoutineDialog
 import com.classbell.bd.ui.settings.AlarmAndRingtoneSettingsCard
@@ -110,7 +117,9 @@ import com.classbell.bd.widget.NextClassesWidgetProvider
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.time.Instant
 import java.time.LocalDate
@@ -119,11 +128,17 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 class MainActivity : ComponentActivity() {
+    private data class FailedOnlineScan(
+        val uris: List<Uri>,
+        val smallImageConfirmed: Boolean
+    )
+
     private var pendingSharedUris = mutableStateOf<List<Uri>>(emptyList())
     private var pendingImportPayload = mutableStateOf<String?>(null)
     private var pendingReviewData = mutableStateOf<Triple<ExtractedRoutineDto, ValidationReport, List<Uri>>?>(null)
     private var analysisErrorMessage = mutableStateOf<String?>(null)
-    private var failedOnlineUris = mutableStateOf<List<Uri>>(emptyList())
+    private var smallImageWarningState = mutableStateOf<Pair<List<Uri>, String>?>(null)
+    private var failedOnlineScan = mutableStateOf<FailedOnlineScan?>(null)
     private var isAnalyzing = mutableStateOf(false)
 
     private val galleryPicker = registerForActivityResult(
@@ -260,6 +275,7 @@ class MainActivity : ComponentActivity() {
                             AlarmScheduler.cancelAllAlarms(this@MainActivity)
                             app.database.dao().wipeAllData()
                             app.settingsStore.clearAll()
+                            SecureApiKeyStore.deleteApiKey(this@MainActivity)
                             NextClassesWidgetProvider.requestRefresh(this@MainActivity)
                         }
                     },
@@ -268,37 +284,19 @@ class MainActivity : ComponentActivity() {
                     onConsumePendingUris = {
                         val uris = pendingSharedUris.value
                         pendingSharedUris.value = emptyList()
-                        isAnalyzing.value = true
-                        failedOnlineUris.value = emptyList()
+                        failedOnlineScan.value = null
                         scope.launch {
-                            try {
-                                when (val outcome = app.routineAnalyzer.analyze(
-                                    context = this@MainActivity,
-                                    imageUris = uris,
-                                    typeHint = RoutineTypeHint.AUTO,
-                                    defaultDurationMinutes = 50
-                                )) {
-                                    is AnalysisOutcome.Success -> {
-                                        pendingReviewData.value = Triple(outcome.extracted, outcome.validationReport, uris)
-                                        if (!outcome.offlineMessage.isNullOrBlank()) {
-                                            analysisErrorMessage.value = outcome.offlineMessage
-                                        }
-                                    }
-                                    is AnalysisOutcome.PhotoNotClear -> {
-                                        val partial = outcome.partialResult
-                                        val partialReport = outcome.validationReport
-                                        if (partial != null && partialReport != null && partialReport.entries.isNotEmpty()) {
-                                            pendingReviewData.value = Triple(partial, partialReport, uris)
-                                        }
-                                        analysisErrorMessage.value = outcome.reason
-                                    }
-                                    is AnalysisOutcome.OfflineBanglaNotice -> {
-                                        failedOnlineUris.value = uris
-                                        analysisErrorMessage.value = outcome.message
-                                    }
-                                }
-                            } finally {
-                                isAnalyzing.value = false
+                            val smallInfo = withContext(Dispatchers.IO) {
+                                ImagePreprocessor.findSmallImage(this@MainActivity, uris)
+                            }
+                            if (smallInfo != null) {
+                                smallImageWarningState.value = uris to "${smallInfo.widthPx}×${smallInfo.heightPx}"
+                            } else {
+                                runRoutineAnalysis(
+                                    app = app,
+                                    uris = uris,
+                                    smallImageConfirmed = false
+                                )
                             }
                         }
                     },
@@ -331,34 +329,88 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                smallImageWarningState.value?.let { (smallUris, dims) ->
+                    AlertDialog(
+                        onDismissRequest = { smallImageWarningState.value = null },
+                        title = { Text(stringResource(R.string.small_image_warning_body)) },
+                        text = {
+                            Text(stringResource(R.string.small_image_warning_dims, dims))
+                        },
+                        confirmButton = {
+                            Button(
+                                onClick = {
+                                    smallImageWarningState.value = null
+                                    scope.launch {
+                                        runRoutineAnalysis(
+                                            app = app,
+                                            uris = smallUris,
+                                            smallImageConfirmed = true
+                                        )
+                                    }
+                                }
+                            ) {
+                                Text(stringResource(R.string.action_continue_anyway))
+                            }
+                        },
+                        dismissButton = {
+                            TextButton(onClick = { smallImageWarningState.value = null }) {
+                                Text(stringResource(R.string.action_choose_another_photo))
+                            }
+                        }
+                    )
+                }
+
                 analysisErrorMessage.value?.let { errMsg ->
                     AlertDialog(
                         onDismissRequest = {
                             analysisErrorMessage.value = null
-                            failedOnlineUris.value = emptyList()
+                            failedOnlineScan.value = null
                         },
                         title = { Text("Routine Notice") },
-                        text = { Text(errMsg) },
+                        text = {
+                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(errMsg)
+                                OutlinedButton(
+                                    onClick = {
+                                        analysisErrorMessage.value = null
+                                        failedOnlineScan.value = null
+                                        val blankDto = ExtractedRoutineDto(
+                                            documentType = "weekly_class_routine",
+                                            title = if (settings.showBanglaDigits) "আমার ক্লাস রুটিন" else "My Class Routine",
+                                            entries = emptyList()
+                                        )
+                                        pendingReviewData.value = Triple(
+                                            blankDto,
+                                            RoutineValidator.validate(blankDto, 50),
+                                            emptyList()
+                                        )
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(stringResource(R.string.action_enter_manually))
+                                }
+                            }
+                        },
                         confirmButton = {
                             TextButton(
                                 onClick = {
                                     analysisErrorMessage.value = null
-                                    failedOnlineUris.value = emptyList()
+                                    failedOnlineScan.value = null
                                 }
                             ) { Text("OK") }
                         },
                         dismissButton = {
-                            if (failedOnlineUris.value.isNotEmpty()) {
+                            failedOnlineScan.value?.let { queued ->
                                 TextButton(
                                     onClick = {
-                                        val queued = failedOnlineUris.value
-                                        failedOnlineUris.value = emptyList()
+                                        failedOnlineScan.value = null
                                         analysisErrorMessage.value = null
                                         scope.launch {
                                             OfflineRoutineQueueWorker.enqueueScanWhenOnline(
-                                                this@MainActivity,
-                                                queued,
-                                                RoutineTypeHint.AUTO
+                                                context = this@MainActivity,
+                                                uris = queued.uris,
+                                                typeHint = RoutineTypeHint.AUTO,
+                                                smallImageConfirmed = queued.smallImageConfirmed
                                             )
                                         }
                                     }
@@ -462,6 +514,51 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private suspend fun runRoutineAnalysis(
+        app: ClassBellApp,
+        uris: List<Uri>,
+        smallImageConfirmed: Boolean
+    ) {
+        isAnalyzing.value = true
+        failedOnlineScan.value = null
+        try {
+            when (val outcome = app.routineAnalyzer.analyze(
+                context = this@MainActivity,
+                imageUris = uris,
+                typeHint = RoutineTypeHint.AUTO,
+                defaultDurationMinutes = 50,
+                allowSmallImages = smallImageConfirmed
+            )) {
+                is AnalysisOutcome.Success -> {
+                    pendingReviewData.value = Triple(outcome.extracted, outcome.validationReport, uris)
+                    if (!outcome.offlineMessage.isNullOrBlank()) {
+                        analysisErrorMessage.value = outcome.offlineMessage
+                    }
+                }
+                is AnalysisOutcome.PhotoNotClear -> {
+                    val partial = outcome.partialResult
+                    val partialReport = outcome.validationReport
+                    if (partial != null && partialReport != null && partialReport.entries.isNotEmpty()) {
+                        pendingReviewData.value = Triple(partial, partialReport, uris)
+                    }
+                    analysisErrorMessage.value = outcome.reason
+                }
+                is AnalysisOutcome.OfflineBanglaNotice -> {
+                    failedOnlineScan.value = FailedOnlineScan(
+                        uris = uris,
+                        smallImageConfirmed = smallImageConfirmed
+                    )
+                    analysisErrorMessage.value = outcome.message
+                }
+                is AnalysisOutcome.SmallImageWarning -> {
+                    smallImageWarningState.value = uris to "${outcome.widthPx}×${outcome.heightPx}"
+                }
+            }
+        } finally {
+            isAnalyzing.value = false
+        }
+    }
+
     private fun launchDocumentScanner() {
         val options = GmsDocumentScannerOptions.Builder()
             .setGalleryImportAllowed(true)
@@ -520,7 +617,8 @@ private fun ClassBellRootScreen(
 ) {
     var tab by remember { mutableStateOf(0) }
     var showAddDialog by remember { mutableStateOf(false) }
-    var showConsentDialog by remember { mutableStateOf(false) }
+    var showPrivacyPolicyDialog by remember { mutableStateOf(false) }
+    var pendingConsentAction by remember { mutableStateOf<(() -> Unit)?>(null) }
     var todayEditEntry by remember { mutableStateOf<ClassEntryEntity?>(null) }
     var todayEditRoom by remember { mutableStateOf("") }
     var shareModalRoutine by remember { mutableStateOf<RoutineEntity?>(null) }
@@ -531,6 +629,10 @@ private fun ClassBellRootScreen(
     var isDownloadingUpdate by remember { mutableStateOf(false) }
 
     val context = LocalContext.current
+    var byokMasked by remember(tab) { mutableStateOf(SecureApiKeyStore.getMaskedLast4(context)) }
+    var byokInput by remember { mutableStateOf("") }
+    var byokTesting by remember { mutableStateOf(false) }
+    var byokTestStatus by remember { mutableStateOf<String?>(null) }
     val uiScope = rememberCoroutineScope()
     val reliability = remember(tab) { OemReliabilityHelper.getStatus(context) }
     val bn = settings.showBanglaDigits
@@ -558,49 +660,192 @@ private fun ClassBellRootScreen(
         )
     }
 
-    if (pendingUris.isNotEmpty()) {
+    if (pendingUris.isNotEmpty() && !showPrivacyPolicyDialog) {
+        if (!settings.privacyConsentAccepted) {
+            AlertDialog(
+                onDismissRequest = onCancelPendingUris,
+                title = { Text(stringResource(R.string.privacy_consent_title)) },
+                text = { Text(stringResource(R.string.privacy_consent_body)) },
+                confirmButton = {
+                    Button(
+                        onClick = {
+                            onUpdateSettings { it.copy(privacyConsentAccepted = true) }
+                            onConsumePendingUris()
+                        }
+                    ) { Text(stringResource(R.string.action_got_it_scan)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showPrivacyPolicyDialog = true }) {
+                        Text(stringResource(R.string.action_read_privacy_policy))
+                    }
+                }
+            )
+        } else {
+            AlertDialog(
+                onDismissRequest = onCancelPendingUris,
+                title = { Text(if (bn) "শেয়ার করা ছবি স্ক্যান করবেন?" else "Scan shared photo?") },
+                text = {
+                    Text(
+                        if (bn) "শেয়ার করা ${pendingUris.size}টি ছবি থেকে রুটিন বের করা হবে।"
+                        else "Extract the routine from ${pendingUris.size} shared photo(s)."
+                    )
+                },
+                confirmButton = {
+                    Button(onClick = onConsumePendingUris) { Text(stringResource(R.string.action_analyze_now)) }
+                },
+                dismissButton = {
+                    TextButton(onClick = onCancelPendingUris) { Text(if (bn) "বাতিল" else "Cancel") }
+                }
+            )
+        }
+    }
+
+    if (pendingConsentAction != null && !showPrivacyPolicyDialog) {
+        val actionToRun = pendingConsentAction
         AlertDialog(
-            onDismissRequest = onCancelPendingUris,
+            onDismissRequest = { pendingConsentAction = null },
             title = { Text(stringResource(R.string.privacy_consent_title)) },
             text = { Text(stringResource(R.string.privacy_consent_body)) },
             confirmButton = {
-                Button(onClick = onConsumePendingUris) { Text(stringResource(R.string.action_analyze_now)) }
+                Button(
+                    onClick = {
+                        pendingConsentAction = null
+                        onUpdateSettings { it.copy(privacyConsentAccepted = true) }
+                        actionToRun?.invoke()
+                    }
+                ) {
+                    Text(stringResource(R.string.action_got_it_scan))
+                }
             },
             dismissButton = {
-                TextButton(onClick = onCancelPendingUris) { Text("Cancel") }
+                TextButton(onClick = { showPrivacyPolicyDialog = true }) {
+                    Text(stringResource(R.string.action_read_privacy_policy))
+                }
             }
         )
     }
 
-    if (showConsentDialog) {
+    if (showPrivacyPolicyDialog) {
         AlertDialog(
-            onDismissRequest = { showConsentDialog = false },
-            title = { Text(stringResource(R.string.privacy_consent_title)) },
-            text = { Text(stringResource(R.string.privacy_consent_body)) },
-            confirmButton = {
-                Button(onClick = { showConsentDialog = false; onScanCamera() }) {
-                    Text(stringResource(R.string.action_scan_camera))
+            onDismissRequest = { showPrivacyPolicyDialog = false },
+            title = { Text(if (bn) "প্রাইভেসি পলিসি (Privacy Policy)" else "Privacy Policy") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        text = if (bn) "১. রুটিন ডেটা শুধু আপনার ফোনেই থাকে" else "1. Routine data stays on your device",
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (bn) "আপনার রুটিন, ক্লাস, পরীক্ষার সময়সূচি, আজকের পরিবর্তন এবং সেটিংস শুধু আপনার ফোনেই (Room ও DataStore) সেভ থাকে। ব্যবহারের জন্য কোনো অ্যাকাউন্ট বা লগইন লাগে না।"
+                        else "Your routines, classes, exam schedules, daily overrides, and settings are stored only on your device (Room and DataStore). No account or sign-in is required.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+
+                    Text(
+                        text = if (bn) "২. স্ক্যান করলে ছবি কোথায় যায়" else "2. When photos leave your device",
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (bn) "ছবি শুধু তখনই ফোন থেকে বাইরে যায় যখন আপনি স্ক্যান করেন। সাধারণ স্ক্যানে ছবি আমাদের Cloudflare Worker-এ যায় এবং সেখান থেকে Google Gemini API-তে পাঠানো হয়। আপনি Settings-এ নিজের Gemini API key সেভ করলে ছবি সরাসরি আপনার ফোন থেকে Google-এ যায়, আমাদের Worker-এ যায় না। আপনি চাইলে অফলাইন OCR বা ম্যানুয়ালি রুটিন যোগ করতে পারেন।"
+                        else "Photos leave your device only when you tap scan. By default, they are sent to our Cloudflare Worker, which forwards them to the Google Gemini API. If you save your own Gemini API key in Settings, photos go directly from your device to Google and bypass our Worker.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+
+                    Text(
+                        text = if (bn) "৩. এক্সট্র্যাক্ট করা রুটিন টেক্সটের ক্যাশ (সর্বোচ্চ ৬০ দিন)" else "3. Extracted routine text cache (up to 60 days)",
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (bn) "একই ছবি বারবার AI দিয়ে পড়া এড়াতে আমরা কেবল এক্সট্র্যাক্ট করা রুটিন JSON টেক্সট সর্বোচ্চ ৬০ দিন পর্যন্ত ক্যাশ করে রাখি। ক্যাশ কী হিসেবে ছবির ফিঙ্গারপ্রিন্ট (SHA-256 হ্যাশ) ব্যবহৃত হয়। কোনো ছবি কখনো ক্যাশে রাখা হয় না।"
+                        else "To avoid repeat AI calls for the same photo, we cache only the extracted routine JSON text (never images) for up to 60 days, keyed by an image SHA-256 fingerprint.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+
+                    Text(
+                        text = if (bn) "৪. Google Gemini API (ফ্রি/আনপেইড টিয়ার) ডেটা ব্যবহারের শর্তাবলি" else "4. Google Gemini API unpaid/free-tier terms",
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "[DEVELOPER: verify the current Gemini API Additional Terms regarding how Google may use data sent through unpaid/free-tier services, then write this section accordingly.]",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+
+                    Text(
+                        text = if (bn) "৫. Cloudflare D1-এ কোন ব্যবহারের পরিসংখ্যান থাকে" else "5. Usage statistics stored in Cloudflare D1",
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (bn) "আমাদের Cloudflare Worker-এর D1 ডেটাবেসে daily_stats টেবিলে কেবল দৈনিক মোট সংখ্যা (date, metric, count) রাখা হয়: analyses, success, failures, call1, call2, flagged, max_tokens, rate_429, এবং model_fail:<modelId>। এখানে কোনো ছবি, রুটিনের তথ্য, নাম, রোল নম্বর বা ব্যক্তিগত ডেটা রাখা হয় না।"
+                        else "Our Cloudflare Worker D1 database stores only aggregate daily counters in daily_stats (date, metric, count): analyses, success, failures, call1, call2, flagged, max_tokens, rate_429, and model_fail:<modelId>. No images, routine contents, names, roll numbers, or personal data are stored there.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+
+                    Text(
+                        text = if (bn) "৬. সব ডেটা যেভাবে মুছবেন" else "6. How to delete all your data",
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = if (bn) "Settings -> সব ডেটা মুছে ফেলুন (Delete all my data)-এ ট্যাপ করলে ফোনের সব রুটিন, সেটিংস, অ্যালার্ম এবং সেভ করা API key মুছে যাবে।"
+                        else "Go to Settings -> Delete all my data to clear all routines, settings, alarms, and any saved API key from this device.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
                 }
             },
-            dismissButton = {
-                TextButton(onClick = { showConsentDialog = false; onPickGallery() }) {
-                    Text(stringResource(R.string.action_pick_gallery))
+            confirmButton = {
+                TextButton(onClick = { showPrivacyPolicyDialog = false }) {
+                    Text(if (bn) "বন্ধ করুন" else "Close")
                 }
             }
         )
     }
 
     if (showAddDialog) {
+        val runWithFirstScanNotice: (() -> Unit) -> Unit = { action ->
+            showAddDialog = false
+            if (settings.privacyConsentAccepted) {
+                action()
+            } else {
+                pendingConsentAction = action
+            }
+        }
         AlertDialog(
             onDismissRequest = { showAddDialog = false },
             title = { Text(stringResource(R.string.add_routine)) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { showAddDialog = false; showConsentDialog = true }, modifier = Modifier.fillMaxWidth()) {
+                    Button(onClick = { runWithFirstScanNotice(onScanCamera) }, modifier = Modifier.fillMaxWidth()) {
                         Text(stringResource(R.string.action_scan_camera))
                     }
-                    OutlinedButton(onClick = { showAddDialog = false; onPickGallery() }, modifier = Modifier.fillMaxWidth()) {
+                    OutlinedButton(onClick = { runWithFirstScanNotice(onPickGallery) }, modifier = Modifier.fillMaxWidth()) {
                         Text(stringResource(R.string.action_pick_gallery))
+                    }
+                    Text(
+                        text = stringResource(R.string.offline_scan_english_only),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            showAddDialog = false
+                            val blankDto = ExtractedRoutineDto(
+                                documentType = "weekly_class_routine",
+                                title = if (bn) "আমার ক্লাস রুটিন" else "My Class Routine",
+                                entries = emptyList()
+                            )
+                            pendingReviewData.value = Triple(
+                                blankDto,
+                                RoutineValidator.validate(blankDto, 50),
+                                emptyList()
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(stringResource(R.string.action_enter_manually))
                     }
                     OutlinedButton(onClick = { showAddDialog = false; onLoadSample(0) }, modifier = Modifier.fillMaxWidth()) {
                         Text("Load Sample: CSE Weekly (EN)")
@@ -610,6 +855,15 @@ private fun ClassBellRootScreen(
                     }
                     OutlinedButton(onClick = { showAddDialog = false; onLoadSample(2) }, modifier = Modifier.fillMaxWidth()) {
                         Text("Load Sample: Exam Schedule")
+                    }
+                    TextButton(
+                        onClick = {
+                            showAddDialog = false
+                            showPrivacyPolicyDialog = true
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(stringResource(R.string.action_read_privacy_policy))
                     }
                 }
             },
@@ -1124,17 +1378,128 @@ private fun ClassBellRootScreen(
                                     )
                                 }
                                 HorizontalDivider()
-                                Text(
-                                    stringResource(R.string.privacy_consent_body),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                OutlinedButton(
+                                    onClick = { showPrivacyPolicyDialog = true },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text(stringResource(R.string.action_read_privacy_policy))
+                                }
                                 Button(
                                     onClick = { showDeleteAllConfirm = true },
                                     colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text(if (bn) "সব ডেটা মুছে ফেলুন" else "Delete all my data")
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Card(shape = RoundedCornerShape(24.dp), modifier = Modifier.fillMaxWidth()) {
+                            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text(
+                                    if (bn) "নিজের Gemini API key (ঐচ্ছিক)" else "Your own Gemini API key (optional)",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text(
+                                    if (bn) "এই key শুধু আপনার ফোনে থাকে। কাউকে শেয়ার করবেন না। key ব্যবহার করলে আপনার নিজের Google অ্যাকাউন্টের ফ্রি লিমিট আর শর্ত প্রযোজ্য।"
+                                    else "This key stays on your phone only. Never share it with anyone. Your own Google account free-tier limits and terms apply.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (byokMasked != null) {
+                                    Text(
+                                        text = if (bn) "সেভ করা key: $byokMasked" else "Saved key: $byokMasked",
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                        OutlinedButton(
+                                            enabled = !byokTesting,
+                                            onClick = {
+                                                val raw = SecureApiKeyStore.getApiKey(context) ?: return@OutlinedButton
+                                                byokTesting = true
+                                                byokTestStatus = null
+                                                uiScope.launch {
+                                                    byokTestStatus = when (SecureApiKeyStore.testApiKey(raw)) {
+                                                        is KeyTestResult.Valid -> if (bn) "Key কাজ করছে।" else "Key works."
+                                                        is KeyTestResult.QuotaExhausted -> if (bn) "আজকের ফ্রি স্ক্যান শেষ। কাল আবার চেষ্টা করুন।" else "Quota exhausted for this key."
+                                                        else -> if (bn) "আপনার দেওয়া API key কাজ করছে না। Settings থেকে key ঠিক করুন অথবা মুছে ফেলুন।" else "Your API key is not working."
+                                                    }
+                                                    byokTesting = false
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("Test key") }
+                                        OutlinedButton(
+                                            onClick = {
+                                                SecureApiKeyStore.deleteApiKey(context)
+                                                byokMasked = null
+                                                byokTestStatus = null
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("Delete key") }
+                                    }
+                                }
+                                OutlinedTextField(
+                                    value = byokInput,
+                                    onValueChange = { byokInput = it; byokTestStatus = null },
+                                    label = { Text(if (bn) "AIza... API key দিন" else "Paste AIza... Gemini API key") },
+                                    singleLine = true,
+                                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                                    if (byokMasked == null) {
+                                        OutlinedButton(
+                                            enabled = !byokTesting && byokInput.isNotBlank(),
+                                            onClick = {
+                                                val candidate = byokInput.trim()
+                                                byokTesting = true
+                                                byokTestStatus = null
+                                                uiScope.launch {
+                                                    byokTestStatus = when (SecureApiKeyStore.testApiKey(candidate)) {
+                                                        is KeyTestResult.Valid -> if (bn) "Key কাজ করছে।" else "Key works."
+                                                        is KeyTestResult.QuotaExhausted -> if (bn) "আজকের ফ্রি স্ক্যান শেষ। কাল আবার চেষ্টা করুন।" else "Quota exhausted for this key."
+                                                        else -> if (bn) "আপনার দেওয়া API key কাজ করছে না।" else "Your API key is not working."
+                                                    }
+                                                    byokTesting = false
+                                                }
+                                            },
+                                            modifier = Modifier.weight(1f)
+                                        ) { Text("Test key") }
+                                    }
+                                    Button(
+                                        enabled = byokInput.isNotBlank(),
+                                        onClick = {
+                                            SecureApiKeyStore.saveApiKey(context, byokInput.trim())
+                                            byokMasked = SecureApiKeyStore.getMaskedLast4(context)
+                                            byokInput = ""
+                                            byokTestStatus = null
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text(if (bn) "Key সেভ করুন" else "Save key") }
+                                }
+                                byokTestStatus?.let { statusText ->
+                                    Text(statusText, style = MaterialTheme.typography.bodySmall)
+                                }
+                                HorizontalDivider()
+                                Text(
+                                    if (bn) "৩ ধাপে ফ্রি key তৈরির নিয়ম:\n১. aistudio.google.com খুলুন এবং Google দিয়ে সাইন ইন করুন।\n২. 'Get API key' → 'Create API key' চাপুন।\n৩. AIza দিয়ে শুরু হওয়া key কপি করে ওপরে সেভ করুন।"
+                                    else "How to get a free key in 3 steps:\n1. Open aistudio.google.com and sign in with Google.\n2. Tap 'Get API key' → 'Create API key'.\n3. Copy the AIza... key and save it above.",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        runCatching {
+                                            context.startActivity(
+                                                Intent(Intent.ACTION_VIEW, Uri.parse("https://aistudio.google.com"))
+                                            )
+                                        }
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Text("aistudio.google.com")
                                 }
                             }
                         }

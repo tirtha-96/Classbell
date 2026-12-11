@@ -19,8 +19,9 @@ class GeminiViaFirebaseAiLogic(
         context: Context,
         imageUris: List<Uri>,
         typeHint: RoutineTypeHint,
-        defaultDurationMinutes: Int
+        defaultDurationMinutes: Int,
+        allowSmallImages: Boolean
     ): AnalysisOutcome {
-        return fallback.analyze(context, imageUris, typeHint, defaultDurationMinutes)
+        return fallback.analyze(context, imageUris, typeHint, defaultDurationMinutes, allowSmallImages)
     }
 }

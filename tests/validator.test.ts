@@ -448,4 +448,45 @@ describe("Shared routine validator vectors", () => {
     }
     expect(EXTRACTION_PROMPT).not.toContain("Fields to ensure exist in the schema");
   });
+
+  it("triggers Call 2 only for flagged, exam/seat-plan, or low-confidence entries — NOT >= 15 clear entries", () => {
+    const days = ["SAT", "SUN", "MON", "TUE", "WED", "THU"];
+    const slots = [
+      ["08:00", "08:50"],
+      ["09:00", "09:50"],
+      ["10:00", "10:50"],
+    ];
+    const clearEntries = Array.from({ length: 16 }, (_, idx) => {
+      const [startTime, endTime] = slots[idx % slots.length];
+      return {
+        kind: "class" as const,
+        dayOfWeek: days[Math.floor(idx / slots.length)],
+        startTime,
+        endTime,
+        subjectName: `Course ${idx + 1}`,
+        room: `Room ${100 + idx}`,
+        confidence: 0.95,
+      };
+    });
+
+    const denseClearReport = validateExtractedRoutine({
+      documentType: "weekly_class_routine",
+      entries: clearEntries,
+    });
+    expect(denseClearReport.entries).toHaveLength(16);
+    expect(denseClearReport.flaggedCount).toBe(0);
+    expect(denseClearReport.hasIssuesRequiringVerification).toBe(false);
+
+    const lowConfReport = validateExtractedRoutine({
+      documentType: "weekly_class_routine",
+      entries: [{ ...clearEntries[0], confidence: 0.8 }],
+    });
+    expect(lowConfReport.hasIssuesRequiringVerification).toBe(true);
+
+    const examReport = validateExtractedRoutine({
+      documentType: "exam_routine",
+      entries: [{ kind: "exam", date: "2026-12-20", startTime: "09:00", endTime: "12:00", subjectName: "CSE 101", confidence: 0.98 }],
+    });
+    expect(examReport.hasIssuesRequiringVerification).toBe(true);
+  });
 });

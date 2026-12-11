@@ -12,10 +12,13 @@ export type RawEntryKind =
 export type InstitutionType =
   | "school"
   | "college_hsc"
+  | "nu_college"
   | "madrasa"
   | "polytechnic"
   | "university"
+  | "medical_dental"
   | "coaching"
+  | "english_medium"
   | "other";
 export type RoutineLayout =
   | "matrix_days_rows"
@@ -87,6 +90,7 @@ export interface RawExtractedEntry {
   dayOfWeek?: string | null;
   daysOfWeek?: string[];
   date?: string | null;
+  rawDateText?: string | null;
   startTime?: string | null;
   endTime?: string | null;
   timeMissing?: boolean;
@@ -103,6 +107,8 @@ export interface RawExtractedEntry {
   groupLabel?: string | null;
   rollRange?: string | null;
   seatInfo?: string | null;
+  notes?: string | null;
+  isDittoNormalized?: boolean;
   isAmbiguous?: boolean;
   creditHours?: number | null;
   isBiweekly?: boolean;
@@ -135,6 +141,7 @@ export interface RawExtractedRoutine {
   perspective?: RoutinePerspective | null;
   title?: string | null;
   institutionHint?: string | null;
+  ramadanDateRange?: string | null;
   workingDaysDetected?: string[];
   weekendDaysDetected?: string[];
   sectionsDetected?: string[];
@@ -170,6 +177,18 @@ export interface FieldDisagreement {
 
 export type ReviewTier = "info" | "amber" | "red";
 
+export interface ValidationFlag {
+  code: string;
+  severity: ReviewTier;
+  reasonEn: string;
+  reasonBn: string;
+  suggestedEndMinutes?: number;
+}
+
+export interface ValidateRoutineOptions {
+  todayIso?: string;
+}
+
 export interface ValidatedEntry extends Omit<RawExtractedEntry, "kind" | "needsReview"> {
   kind: "class" | "lab" | "exam";
   rawKind: RawEntryKind;
@@ -180,6 +199,7 @@ export interface ValidatedEntry extends Omit<RawExtractedEntry, "kind" | "needsR
   isBlocking: boolean;
   blockingReasons: string[];
   reviewTier: ReviewTier;
+  flags: ValidationFlag[];
   needsConfirmation: boolean;
   needsReview: boolean;
   fieldDisagreements: FieldDisagreement[];
@@ -198,6 +218,126 @@ export const DAY_CODE_FULL_NAME: Record<DayCode, string> = {
   THU: "Thursday",
   FRI: "Friday",
 };
+
+export const DAY_CODE_BN_NAME: Record<DayCode, string> = {
+  SAT: "শনিবার",
+  SUN: "রবিবার",
+  MON: "সোমবার",
+  TUE: "মঙ্গলবার",
+  WED: "বুধবার",
+  THU: "বৃহস্পতিবার",
+  FRI: "শুক্রবার",
+};
+
+const JS_UTC_DAY_TO_CODE: DayCode[] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+
+export function computeWeekdayFromIsoDate(rawDate?: string | null): DayCode | null {
+  const iso = normalizeDateForComparison(rawDate);
+  const match = iso.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const d = new Date(Date.UTC(year, month - 1, day));
+  if (d.getUTCFullYear() !== year || d.getUTCMonth() !== month - 1 || d.getUTCDate() !== day) {
+    return null;
+  }
+  return JS_UTC_DAY_TO_CODE[d.getUTCDay()] ?? null;
+}
+
+const NON_GREGORIAN_CALENDAR_RE =
+  /বৈশাখ|জ্যৈষ্ঠ|আষাঢ়|আষাঢ়|শ্রাবণ|ভাদ্র|আশ্বিন|কার্তিক|অগ্রহায়ণ|অগ্রহায়ণ|পৌষ|মাঘ|ফাল্গুন|চৈত্র|বঙ্গাব্দ|মহররম|সফর|রবিউল|জমাদিউল|রজব|শাবান|রমজান|শাওয়াল|শাওয়াল|জিলকদ|জিলহজ|হিজরি|\b(?:hijri|muharram|safar|rajab|shaban|ramadan|shawwal|dhul)\b/i;
+
+export function isNonGregorianDateText(raw?: string | null): boolean {
+  if (!raw?.trim()) return false;
+  return NON_GREGORIAN_CALENDAR_RE.test(raw);
+}
+
+const KNOWN_SHORT_SUBJECT_ACRONYMS = new Set([
+  "ICT",
+  "BGS",
+  "PHY",
+  "CHE",
+  "BIO",
+  "MAT",
+  "ENG",
+  "BAN",
+  "BNG",
+  "ECO",
+  "ACC",
+  "FIN",
+  "MGT",
+  "BUS",
+  "LAW",
+  "CSE",
+  "EEE",
+  "ECE",
+  "BBA",
+  "MBA",
+  "HSC",
+  "SSC",
+  "ART",
+  "PE",
+  "GK",
+  "IT",
+  "CS",
+  "AI",
+  "ME",
+  "CE",
+  "TE",
+  "IPE",
+  "SWE",
+  "MIS",
+  "SOC",
+  "GEO",
+  "HIS",
+  "REL",
+  "AGR",
+  "LAB",
+]);
+
+/**
+ * Returns true if subjectName looks purely like teacher initials (e.g. "MR", "M.R.", "Dr. K.H.")
+ * and no subjectCode is present.
+ */
+export function looksLikeTeacherInitialsOnly(
+  subjectName?: string | null,
+  subjectCode?: string | null
+): boolean {
+  if (subjectCode && subjectCode.trim()) return false;
+  const trimmed = (subjectName ?? "").trim();
+  if (!trimmed) return false;
+  if (/^(?:Dr\.?|Prof\.?|Md\.?|Mr\.?|Ms\.?|Mrs\.?)\s*[A-Z](?:\.?\s*[A-Z]){0,3}\.?$/i.test(trimmed)) {
+    return true;
+  }
+  if (/^[A-Z]\.(?:\s*[A-Z]\.){1,3}$/.test(trimmed)) {
+    return true;
+  }
+  if (/^[A-Z]{2,3}$/.test(trimmed) && !KNOWN_SHORT_SUBJECT_ACRONYMS.has(trimmed)) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Detects a clear subject/course code printed in sourceText when subjectCode was left empty.
+ */
+export function detectPrintedSubjectCode(sourceText?: string | null): string | null {
+  if (!sourceText?.trim()) return null;
+  const text = normalizeBanglaDigits(sourceText);
+  const alphaCode = text.match(/\b([A-Z]{2,5}[-\s]?\d{3,4}[A-Z]?)\b/);
+  if (alphaCode) {
+    const candidate = alphaCode[1].trim();
+    if (!/^(?:ROOM|HALL|LAB|SEC|GRP|ROLL|PAGE|DAY)\b/i.test(candidate)) {
+      return candidate;
+    }
+  }
+  const labeledNumeric = text.match(/(?:code|sub\.?\s*code|কোড|বিষয়\s*কোড)\s*[:#-]?\s*(\d{3,6})\b/i);
+  if (labeledNumeric) return labeledNumeric[1];
+  const parenNumeric = text.match(/(?<!(?:room|rm|hall|roll|কক্ষ|রোল)\s*)\((\d{3,6})\)/i);
+  if (parenNumeric) return parenNumeric[1];
+  return null;
+}
 
 export function normalizeBanglaDigits(str: string): string {
   const map: Record<string, string> = {
@@ -617,7 +757,11 @@ export function formatMinutes12h(mins: number): string {
   return `${String(h12).padStart(2, "0")}:${m} ${period}`;
 }
 
-export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDuration = 50) {
+export function validateExtractedRoutine(
+  raw: RawExtractedRoutine,
+  defaultDuration = 50,
+  options: ValidateRoutineOptions = {}
+) {
   const emptyAnalysis = {
     hasCreditData: false,
     totalCreditHours: null as number | null,
@@ -787,29 +931,90 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
 
   const nonClassBreaks = new Set<RawEntryKind>(["break", "assembly", "prayer"]);
 
+  const todayIso =
+    options.todayIso && /^\d{4}-\d{2}-\d{2}$/.test(options.todayIso)
+      ? options.todayIso
+      : new Date().toISOString().slice(0, 10);
+
+  const pushFlag = (flags: ValidationFlag[], flag: ValidationFlag) => {
+    if (!flags.some((f) => f.code === flag.code && f.reasonEn === flag.reasonEn)) {
+      flags.push(flag);
+    }
+  };
+
   const validated: ValidatedEntry[] = [];
   for (const { entry, dayUnconfirmed } of deduped) {
     const reasons: string[] = [];
     const blockingReasons: string[] = [];
+    const flags: ValidationFlag[] = [];
     let isHardUnclear = false;
 
-    if (entry.reviewReason?.trim()) reasons.push(entry.reviewReason.trim());
-    if (dayUnconfirmed) reasons.push("Day shorthand convention unconfirmed");
-    if (entry.verdict === "uncertain") reasons.push("Second read marked uncertain — confirm");
-    if (entry.verdict === "not_in_image") reasons.push("Second read did not find this in image — confirm");
+    if (entry.reviewReason?.trim()) {
+      const rr = entry.reviewReason.trim();
+      reasons.push(rr);
+      pushFlag(flags, {
+        code: "MODEL_REVIEW_NOTE",
+        severity: "amber",
+        reasonEn: rr,
+        reasonBn: rr === "AM/PM unclear"
+          ? "সকাল/বিকাল (AM/PM) স্পষ্ট নয়"
+          : rr === "Rotation rule unclear"
+          ? "ওয়ার্ড/ব্যাচ রোটেশন নিয়ম স্পষ্ট নয়"
+          : `যাচাই প্রয়োজন: ${rr}`,
+      });
+    }
+    if (dayUnconfirmed) {
+      reasons.push("Day shorthand convention unconfirmed");
+      pushFlag(flags, {
+        code: "UNCONFIRMED_DAY_SHORTHAND",
+        severity: "amber",
+        reasonEn: "Day shorthand convention unconfirmed",
+        reasonBn: "দিনের সংক্ষিপ্ত কোড নিশ্চিত নয়",
+      });
+    }
+    if (entry.verdict === "uncertain") {
+      reasons.push("Second read marked uncertain — confirm");
+      pushFlag(flags, {
+        code: "SECOND_READ_UNCERTAIN",
+        severity: "amber",
+        reasonEn: "Second read marked uncertain — confirm",
+        reasonBn: "দ্বিতীয় যাচাইয়ে অনিশ্চিত — মিলিয়ে নিন",
+      });
+    }
+    if (entry.verdict === "not_in_image") {
+      reasons.push("Second read did not find this in image — confirm");
+      pushFlag(flags, {
+        code: "SECOND_READ_NOT_IN_IMAGE",
+        severity: "amber",
+        reasonEn: "Second read did not find this in image — confirm",
+        reasonBn: "দ্বিতীয় যাচাইয়ে ছবিতে পাওয়া যায়নি — মিলিয়ে নিন",
+      });
+    }
 
     const normalizedDay = normalizeDayCode(entry.dayOfWeek);
 
-    // Resolve period number from legend if times omitted
+    // Rule 7: Period number referenced but missing from periodLegend -> red (blocking)
     let effectiveStartStr = entry.startTime ?? null;
     let effectiveEndStr = entry.endTime ?? null;
-    if (!effectiveStartStr && typeof entry.periodNumber === "number") {
+    let periodLegendMissing = false;
+    if (typeof entry.periodNumber === "number") {
       const legendSlot = periodMap.get(entry.periodNumber);
       if (legendSlot) {
-        effectiveStartStr = legendSlot.startTime;
-        effectiveEndStr = effectiveEndStr || legendSlot.endTime;
-      } else {
-        reasons.push(`Period ${entry.periodNumber} time legend missing`);
+        if (!effectiveStartStr) effectiveStartStr = legendSlot.startTime;
+        if (!effectiveEndStr) effectiveEndStr = legendSlot.endTime;
+      } else if (!effectiveStartStr || periodMap.size > 0) {
+        periodLegendMissing = true;
+        const msgEn = `Period ${entry.periodNumber} time legend missing`;
+        const msgBn = `${entry.periodNumber} নং পিরিয়ডের সময় তালিকা পাওয়া যায়নি`;
+        reasons.push(msgEn);
+        blockingReasons.push(msgEn);
+        isHardUnclear = true;
+        pushFlag(flags, {
+          code: "PERIOD_LEGEND_MISSING",
+          severity: "red",
+          reasonEn: msgEn,
+          reasonBn: msgBn,
+        });
       }
     }
 
@@ -842,7 +1047,7 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
         parsedEnd = endToken.minutes;
         if (!endToken.hasExplicitMeridiem && startMinutes >= parsedEnd && endToken.rawHour >= 1 && endToken.rawHour <= 11) {
           const candidatePmEnd = (endToken.rawHour + 12) * 60 + endToken.minute;
-          const allowEveningShift = endToken.rawHour <= 6 || startMinutes >= 12 * 60 || entryEveningCue;
+          const allowEveningShift = endToken.rawHour <= 6 || entryEveningCue;
           if (allowEveningShift && candidatePmEnd - startMinutes <= 240) {
             parsedEnd = candidatePmEnd;
           }
@@ -858,7 +1063,15 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
       timeMissing = true;
       isHardUnclear = true;
       reasons.push("Start time missing");
-      blockingReasons.push("Missing start time");
+      if (!periodLegendMissing) {
+        blockingReasons.push("Missing start time");
+        pushFlag(flags, {
+          code: "MISSING_START_TIME",
+          severity: "red",
+          reasonEn: "Start time missing",
+          reasonBn: "শুরুর সময় পাওয়া যায়নি",
+        });
+      }
     }
 
     // Advance AM/PM sequence using breaks/assemblies/prayers, then exclude non-class slots from class reminders
@@ -866,15 +1079,67 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
       continue;
     }
 
-    if (!timeMissing && startMinutes >= parsedEnd) {
-      reasons.push("Start time is not before end time");
+    // Rule 3: End time before start time -> red (blocking) unless +12h PM correction makes duration valid (20..240m) -> amber with suggested fix
+    let endBeforeStartHandled = false;
+    if (!timeMissing && endToken !== null && startMinutes >= parsedEnd) {
+      endBeforeStartHandled = true;
+      const pmCandidate = parsedEnd < 12 * 60 ? parsedEnd + 12 * 60 : -1;
+      const pmDuration = pmCandidate - startMinutes;
+      if (pmCandidate >= 0 && pmCandidate < 24 * 60 && pmDuration >= 20 && pmDuration <= 240) {
+        const suggestedText = formatMinutes12h(pmCandidate);
+        const msgEn = `End before start — did you mean ${suggestedText}?`;
+        const msgBn = `শেষের সময় শুরুর আগে — এটি কি ${suggestedText} হবে?`;
+        reasons.push(msgEn);
+        pushFlag(flags, {
+          code: "END_BEFORE_START_PM_FIX",
+          severity: "amber",
+          reasonEn: msgEn,
+          reasonBn: msgBn,
+          suggestedEndMinutes: pmCandidate,
+        });
+      } else {
+        const msgEn = "Start time is not before end time";
+        const msgBn = "শেষের সময় শুরুর সময়ের আগে";
+        reasons.push(msgEn);
+        blockingReasons.push(msgEn);
+        isHardUnclear = true;
+        pushFlag(flags, {
+          code: "END_BEFORE_START",
+          severity: "red",
+          reasonEn: msgEn,
+          reasonBn: msgBn,
+        });
+      }
     }
-    const duration = parsedEnd - startMinutes;
-    if (!timeMissing && (duration < 20 || duration > 240)) {
-      reasons.push(`Duration unusual (${duration}m)`);
-    }
-    if (!timeMissing && (startMinutes < 6 * 60 || startMinutes > 23 * 60)) {
-      reasons.push("Time outside 06:00–23:00");
+
+    // Rule 2: Time outside 06:00–22:00 -> amber; duration < 20m or > 4h (240m) -> amber
+    if (!timeMissing) {
+      const effectiveEndForBounds = endBeforeStartHandled ? startMinutes : parsedEnd;
+      if (startMinutes < 6 * 60 || startMinutes > 22 * 60 || effectiveEndForBounds > 22 * 60) {
+        const msgEn = "Time outside 06:00–22:00";
+        const msgBn = "সময় সকাল ৬টা–রাত ১০টার বাইরে";
+        reasons.push(msgEn);
+        pushFlag(flags, {
+          code: "TIME_OUT_OF_BOUNDS",
+          severity: "amber",
+          reasonEn: msgEn,
+          reasonBn: msgBn,
+        });
+      }
+      if (!endBeforeStartHandled) {
+        const duration = parsedEnd - startMinutes;
+        if (duration < 20 || duration > 240) {
+          const msgEn = `Duration unusual (${duration}m)`;
+          const msgBn = `অস্বাভাবিক সময়কাল (${duration} মিনিট)`;
+          reasons.push(msgEn);
+          pushFlag(flags, {
+            code: "DURATION_OUT_OF_BOUNDS",
+            severity: "amber",
+            reasonEn: msgEn,
+            reasonBn: msgBn,
+          });
+        }
+      }
     }
 
     const resolvedRoom =
@@ -890,14 +1155,61 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
       reasons.push("Subject name missing");
       blockingReasons.push("Unreadable entry");
       isHardUnclear = true;
+      pushFlag(flags, {
+        code: "MISSING_SUBJECT",
+        severity: "red",
+        reasonEn: "Subject name missing",
+        reasonBn: "বিষয়ের নাম পাওয়া যায়নি",
+      });
+    } else {
+      // Rule 6: Subject code printed in sourceText but empty after extraction, OR subject looks like teacher initials only -> amber
+      if (!trimmedCode) {
+        const printedCode = detectPrintedSubjectCode(entry.sourceText);
+        if (printedCode) {
+          const msgEn = `Subject code ("${printedCode}") printed in cell but not extracted`;
+          const msgBn = `বিষয় কোড ("${printedCode}") আলাদাভাবে পড়া যায়নি`;
+          reasons.push(msgEn);
+          pushFlag(flags, {
+            code: "MISSING_SUBJECT_CODE",
+            severity: "amber",
+            reasonEn: msgEn,
+            reasonBn: msgBn,
+          });
+        }
+      }
+      if (looksLikeTeacherInitialsOnly(trimmedName, trimmedCode)) {
+        const msgEn = `"${trimmedName}" looks like teacher initials, not a subject`;
+        const msgBn = `"${trimmedName}" শিক্ষকের নামের সংক্ষিপ্ত রূপ মনে হচ্ছে`;
+        reasons.push(msgEn);
+        pushFlag(flags, {
+          code: "SUBJECT_LOOKS_LIKE_TEACHER_INITIALS",
+          severity: "amber",
+          reasonEn: msgEn,
+          reasonBn: msgBn,
+        });
+      }
     }
 
     if (typeof entry.confidence === "number" && entry.confidence < 0.6) {
-      reasons.push(`Unreadable confidence (${Math.round(entry.confidence * 100)}%)`);
+      const pct = Math.round(entry.confidence * 100);
+      reasons.push(`Unreadable confidence (${pct}%)`);
       blockingReasons.push("Unreadable entry");
       isHardUnclear = true;
+      pushFlag(flags, {
+        code: "UNREADABLE_CONFIDENCE",
+        severity: "red",
+        reasonEn: `Unreadable text (${pct}% confidence)`,
+        reasonBn: `লেখা অস্পষ্ট (${pct}% নিশ্চিত)`,
+      });
     } else if (typeof entry.confidence === "number" && entry.confidence < 0.85) {
-      reasons.push(`Low confidence (${Math.round(entry.confidence * 100)}%)`);
+      const pct = Math.round(entry.confidence * 100);
+      reasons.push(`Low confidence (${pct}%)`);
+      pushFlag(flags, {
+        code: "LOW_CONFIDENCE",
+        severity: "amber",
+        reasonEn: `Low confidence (${pct}%) — check against photo`,
+        reasonBn: `কম নিশ্চিত (${pct}%) — মূল ছবি মিলিয়ে নিন`,
+      });
     }
 
     const isExamLike =
@@ -905,15 +1217,100 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
       raw.documentType === "exam_schedule" ||
       raw.documentType === "seat_plan" ||
       entry.kind === "exam";
+
+    // Rule 1: Weekday–date consistency & non-Gregorian date without Gregorian date -> red (blocking)
+    const normalizedIsoDateCandidate = normalizeDateForComparison(entry.date);
+    const validEntryIsoDate = /^\d{4}-\d{2}-\d{2}$/.test(normalizedIsoDateCandidate)
+      ? normalizedIsoDateCandidate
+      : null;
+
+    const nonGregorianRaw =
+      (entry.rawDateText?.trim() && !validEntryIsoDate ? entry.rawDateText.trim() : null) ||
+      (!validEntryIsoDate && isNonGregorianDateText(entry.date) ? entry.date!.trim() : null);
+
+    if (nonGregorianRaw) {
+      const msgEn = `Bangla/Hijri date ("${nonGregorianRaw}") — enter Gregorian date`;
+      const msgBn = `বঙ্গাব্দ/হিজরি তারিখ ("${nonGregorianRaw}") — ইংরেজি তারিখ দিন`;
+      reasons.push(msgEn);
+      blockingReasons.push(msgEn);
+      isHardUnclear = true;
+      pushFlag(flags, {
+        code: "NON_GREGORIAN_DATE",
+        severity: "red",
+        reasonEn: msgEn,
+        reasonBn: msgBn,
+      });
+    }
+
+    if (validEntryIsoDate && normalizedDay) {
+      const expectedWeekday = computeWeekdayFromIsoDate(validEntryIsoDate);
+      if (expectedWeekday && expectedWeekday !== normalizedDay) {
+        const msgEn = `Date ${validEntryIsoDate} is ${DAY_CODE_FULL_NAME[expectedWeekday]}, not ${DAY_CODE_FULL_NAME[normalizedDay]}`;
+        const msgBn = `${validEntryIsoDate} তারিখটি ${DAY_CODE_BN_NAME[expectedWeekday]}, ${DAY_CODE_BN_NAME[normalizedDay]} নয়`;
+        reasons.push(msgEn);
+        blockingReasons.push(msgEn);
+        isHardUnclear = true;
+        pushFlag(flags, {
+          code: "WEEKDAY_DATE_MISMATCH",
+          severity: "red",
+          reasonEn: msgEn,
+          reasonBn: msgBn,
+        });
+      }
+    }
+
+    // Rule 5: Exam date in the past -> amber
+    if (isExamLike && validEntryIsoDate && validEntryIsoDate < todayIso) {
+      const msgEn = `Exam date (${validEntryIsoDate}) is in the past`;
+      const msgBn = `পরীক্ষার তারিখ (${validEntryIsoDate}) পেরিয়ে গেছে`;
+      reasons.push(msgEn);
+      pushFlag(flags, {
+        code: "EXAM_DATE_IN_PAST",
+        severity: "amber",
+        reasonEn: msgEn,
+        reasonBn: msgBn,
+      });
+    }
+
     if (!isExamLike && !normalizedDay) {
       reasons.push("Day of week missing");
       blockingReasons.push("Missing day of week");
       isHardUnclear = true;
+      pushFlag(flags, {
+        code: "MISSING_DAY",
+        severity: "red",
+        reasonEn: "Day of week missing",
+        reasonBn: "বার (দিন) পাওয়া যায়নি",
+      });
     }
-    if (isExamLike && !entry.date?.trim() && !normalizedDay) {
+    if (isExamLike && !validEntryIsoDate && !entry.date?.trim() && !normalizedDay && !nonGregorianRaw) {
       reasons.push("Exam date missing");
       blockingReasons.push("Missing exam date");
       isHardUnclear = true;
+      pushFlag(flags, {
+        code: "MISSING_EXAM_DATE",
+        severity: "red",
+        reasonEn: "Exam date missing",
+        reasonBn: "পরীক্ষার তারিখ পাওয়া যায়নি",
+      });
+    }
+
+    // Info-only flags (never block, never escalate to amber): Friday entries & ditto-normalized entries
+    if (normalizedDay === "FRI") {
+      pushFlag(flags, {
+        code: "FRIDAY_ENTRY",
+        severity: "info",
+        reasonEn: "Friday session — kept as printed",
+        reasonBn: "শুক্রবারের ক্লাস — রুটিন অনুযায়ী রাখা হয়েছে",
+      });
+    }
+    if (entry.isDittoNormalized) {
+      pushFlag(flags, {
+        code: "DITTO_NORMALIZED",
+        severity: "info",
+        reasonEn: 'Expanded from ditto mark ("ঐ"/") above',
+        reasonBn: 'উপরের "ঐ" চিহ্ন থেকে পূরণ করা হয়েছে',
+      });
     }
 
     if (isHardUnclear) hardUnclearCount++;
@@ -988,16 +1385,31 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
       );
 
     const verdictNeedsConfirm = entry.verdict === "uncertain" || entry.verdict === "not_in_image";
+    const hasRedFlag = flags.some((f) => f.severity === "red");
+    const hasAmberFlag = flags.some((f) => f.severity === "amber");
     const reviewTier: ReviewTier =
-      blockingReasons.length > 0 || isHardUnclear || timeMissing
+      hasRedFlag || blockingReasons.length > 0 || isHardUnclear || timeMissing
         ? "red"
-        : reasons.length > 0 ||
+        : hasAmberFlag ||
+            reasons.length > 0 ||
             Boolean(entry.needsReview) ||
             resolvedHasAlternative ||
             verdictNeedsConfirm ||
             (typeof entry.confidence === "number" && entry.confidence < 0.85)
           ? "amber"
           : "info";
+
+    if (reviewTier === "amber" && !hasAmberFlag) {
+      pushFlag(flags, {
+        code: resolvedHasAlternative ? "ALTERNATIVE_OPTION" : "NEEDS_REVIEW",
+        severity: "amber",
+        reasonEn: resolvedAlternativeLabel || "Please verify against the original photo",
+        reasonBn: resolvedHasAlternative
+          ? "বিকল্প কোর্স — আপনার কোর্সটি বেছে নিন"
+          : "মূল ছবির সাথে মিলিয়ে নিন",
+      });
+    }
+
     if (reviewTier !== "info" && (!Array.isArray(entry.box_2d) || entry.box_2d.length !== 4)) {
       reasons.push("Source location missing — inspect the full image");
     }
@@ -1007,6 +1419,7 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
       kind: baseKind,
       rawKind: entry.kind,
       dayOfWeek: normalizedDay,
+      date: validEntryIsoDate ?? entry.date ?? null,
       subjectName: resolvedSubjectName,
       section: inferredSection,
       groupTag: resolvedGroupTag,
@@ -1021,11 +1434,12 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
       alternatives: mergedAlternatives,
       room: resolvedRoom,
       startMinutes,
-      endMinutes: Math.max(parsedEnd, startMinutes + 20),
+      endMinutes: endBeforeStartHandled ? parsedEnd : Math.max(parsedEnd, startMinutes + 20),
       timeMissing,
-      isBlocking: blockingReasons.length > 0,
+      isBlocking: blockingReasons.length > 0 || hasRedFlag,
       blockingReasons,
       reviewTier,
+      flags,
       needsConfirmation: verdictNeedsConfirm,
       fieldDisagreements: [],
       needsReview:
@@ -1063,18 +1477,24 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
     }
   }
 
-  // Same-section/group overlaps and duplicate-course-on-same-day checks.
-
+  // Rule 4: Same group/section/shift/stream overlaps and duplicate-course-on-same-day checks.
   for (let i = 0; i < validated.length; i++) {
     const a = validated[i];
 
     for (let j = i + 1; j < validated.length; j++) {
       const b = validated[j];
-      const sameSlot = (a.dayOfWeek && a.dayOfWeek === b.dayOfWeek) || (a.date && a.date === b.date);
-      const sameSection = (a.section ?? "") === (b.section ?? "");
-      if (!sameSlot || !sameSection) continue;
+      const sameSlot =
+        a.date && b.date
+          ? a.date === b.date
+          : Boolean(a.dayOfWeek && b.dayOfWeek && a.dayOfWeek === b.dayOfWeek);
+      const sameSection = (a.section ?? "").trim().toLowerCase() === (b.section ?? "").trim().toLowerCase();
+      const sameShift = (a.shift ?? "").trim().toLowerCase() === (b.shift ?? "").trim().toLowerCase();
+      const sameStream = (a.stream ?? "").trim().toLowerCase() === (b.stream ?? "").trim().toLowerCase();
+      if (!sameSlot || !sameSection || !sameShift || !sameStream) continue;
 
-      const overlaps = !a.timeMissing && !b.timeMissing && a.startMinutes < b.endMinutes && b.startMinutes < a.endMinutes;
+      const aValidRange = !a.timeMissing && a.endMinutes > a.startMinutes;
+      const bValidRange = !b.timeMissing && b.endMinutes > b.startMinutes;
+      const overlaps = aValidRange && bValidRange && a.startMinutes < b.endMinutes && b.startMinutes < a.endMinutes;
       if (overlaps) {
         if (a.kind === "lab" && b.kind === "lab") {
           const aSingle = a.groupTag && !/[/,&+]/.test(a.groupTag);
@@ -1095,8 +1515,11 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
           if (a.reviewTier !== "red") a.reviewTier = "amber";
           if (b.reviewTier !== "red") b.reviewTier = "amber";
           const msg = `Shared lab slot (${combinedLabel}) — confirm your sub-group`;
+          const msgBn = `যৌথ ল্যাব স্লট (${combinedLabel}) — আপনার সাব-গ্রুপ নিশ্চিত করুন`;
           if (!a.reviewReason?.includes("Shared lab slot")) a.reviewReason = [a.reviewReason, msg].filter(Boolean).join("; ");
           if (!b.reviewReason?.includes("Shared lab slot")) b.reviewReason = [b.reviewReason, msg].filter(Boolean).join("; ");
+          pushFlag(a.flags, { code: "SHARED_LAB_SLOT", severity: "amber", reasonEn: msg, reasonBn: msgBn });
+          pushFlag(b.flags, { code: "SHARED_LAB_SLOT", severity: "amber", reasonEn: msg, reasonBn: msgBn });
           continue;
         }
 
@@ -1114,8 +1537,18 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
           if (a.reviewTier !== "red") a.reviewTier = "amber";
           if (b.reviewTier !== "red") b.reviewTier = "amber";
           const altMsg = "Alternative option at same slot — keep yours";
+          const altMsgBn = "একই সময়ে বিকল্প কোর্স — আপনারটি রাখুন";
           if (!a.reviewReason?.includes("Alternative")) a.reviewReason = [a.reviewReason, altMsg].filter(Boolean).join("; ");
           if (!b.reviewReason?.includes("Alternative")) b.reviewReason = [b.reviewReason, altMsg].filter(Boolean).join("; ");
+          pushFlag(a.flags, { code: "ALTERNATIVE_OPTION", severity: "amber", reasonEn: altMsg, reasonBn: altMsgBn });
+          pushFlag(b.flags, { code: "ALTERNATIVE_OPTION", severity: "amber", reasonEn: altMsg, reasonBn: altMsgBn });
+          continue;
+        }
+
+        // Different single sub-groups in same section don't overlap for a single student
+        const aSingleGrp = a.groupTag && !/[/,&+]/.test(a.groupTag);
+        const bSingleGrp = b.groupTag && !/[/,&+]/.test(b.groupTag);
+        if (aSingleGrp && bSingleGrp && a.groupTag !== b.groupTag) {
           continue;
         }
 
@@ -1123,8 +1556,14 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
         b.needsReview = true;
         if (a.reviewTier !== "red") a.reviewTier = "amber";
         if (b.reviewTier !== "red") b.reviewTier = "amber";
-        a.reviewReason = [a.reviewReason, `Overlaps with ${b.subjectName ?? "another class"}`].filter(Boolean).join("; ");
-        b.reviewReason = [b.reviewReason, `Overlaps with ${a.subjectName ?? "another class"}`].filter(Boolean).join("; ");
+        const aMsgEn = `Overlaps with ${b.subjectName ?? "another class"}`;
+        const aMsgBn = `${b.subjectName ?? "অন্য ক্লাস"}-এর সাথে সময় মিলে গেছে`;
+        const bMsgEn = `Overlaps with ${a.subjectName ?? "another class"}`;
+        const bMsgBn = `${a.subjectName ?? "অন্য ক্লাস"}-এর সাথে সময় মিলে গেছে`;
+        a.reviewReason = [a.reviewReason, aMsgEn].filter(Boolean).join("; ");
+        b.reviewReason = [b.reviewReason, bMsgEn].filter(Boolean).join("; ");
+        pushFlag(a.flags, { code: "OVERLAP", severity: "amber", reasonEn: aMsgEn, reasonBn: aMsgBn });
+        pushFlag(b.flags, { code: "OVERLAP", severity: "amber", reasonEn: bMsgEn, reasonBn: bMsgBn });
       } else {
         // Same course twice on same day at different times -> Amber flag
         const sameGroup = (a.groupTag ?? "") === (b.groupTag ?? "");
@@ -1136,8 +1575,11 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
           if (a.reviewTier !== "red") a.reviewTier = "amber";
           if (b.reviewTier !== "red") b.reviewTier = "amber";
           const dupMsg = "Appears twice on same day at different times";
+          const dupMsgBn = "একই দিনে দুবার আছে — মিলিয়ে নিন";
           if (!a.reviewReason?.includes(dupMsg)) a.reviewReason = [a.reviewReason, dupMsg].filter(Boolean).join("; ");
           if (!b.reviewReason?.includes(dupMsg)) b.reviewReason = [b.reviewReason, dupMsg].filter(Boolean).join("; ");
+          pushFlag(a.flags, { code: "DUPLICATE_SAME_DAY", severity: "amber", reasonEn: dupMsg, reasonBn: dupMsgBn });
+          pushFlag(b.flags, { code: "DUPLICATE_SAME_DAY", severity: "amber", reasonEn: dupMsg, reasonBn: dupMsgBn });
         }
       }
     }
@@ -1325,7 +1767,6 @@ export function validateExtractedRoutine(raw: RawExtractedRoutine, defaultDurati
   const hasIssuesRequiringVerification =
     flaggedCount > 0 ||
     isExamOrSeatPlan ||
-    validated.length >= 15 ||
     hasLowConfidence;
 
   return {
@@ -1406,6 +1847,15 @@ export function diffExtractionCalls(
         needsConfirmation: true,
         needsReview: true,
         reviewTier: e1.reviewTier === "red" ? "red" : "amber",
+        flags: [
+          ...(e1.flags ?? []),
+          {
+            code: "FIRST_READ_ONLY",
+            severity: "amber",
+            reasonEn: "Only detected in first read — please verify",
+            reasonBn: "শুধু প্রথম পাঠে পাওয়া গেছে — মূল ছবি মিলিয়ে নিন",
+          },
+        ],
         reviewReason: [e1.reviewReason, "Only detected in first read — please verify"].filter(Boolean).join("; "),
       };
     }
@@ -1488,6 +1938,27 @@ export function diffExtractionCalls(
         ? "Auditor marked entry uncertain"
         : null;
 
+    const nextFlags: ValidationFlag[] = [...(e1.flags ?? [])];
+    if (verdictReason) {
+      nextFlags.push({
+        code: e2.verdict === "not_in_image" ? "AUDITOR_NOT_IN_IMAGE" : "AUDITOR_UNCERTAIN",
+        severity: "amber",
+        reasonEn: verdictReason,
+        reasonBn:
+          e2.verdict === "not_in_image"
+            ? "দ্বিতীয় যাচাইয়ে ছবিতে পাওয়া যায়নি"
+            : "দ্বিতীয় যাচাইয়ে অনিশ্চিত — মিলিয়ে নিন",
+      });
+    }
+    if (diffSummary) {
+      nextFlags.push({
+        code: "CALL_DISAGREEMENT",
+        severity: "amber",
+        reasonEn: `Two reads differed (${diffSummary})`,
+        reasonBn: `দুই পাঠে অমিল পাওয়া গেছে (${diffs.map((d) => d.field).join(", ")}) — সঠিকটি বেছে নিন`,
+      });
+    }
+
     return {
       ...e1,
       verdict: e2.verdict ?? e1.verdict ?? null,
@@ -1495,6 +1966,7 @@ export function diffExtractionCalls(
       needsConfirmation: true,
       needsReview: true,
       reviewTier: e1.reviewTier === "red" ? "red" : "amber",
+      flags: nextFlags,
       fieldDisagreements: diffs,
       reviewReason: [
         e1.reviewReason,
@@ -1514,6 +1986,15 @@ export function diffExtractionCalls(
         needsConfirmation: true,
         needsReview: true,
         reviewTier: e2.reviewTier === "red" ? "red" : "amber",
+        flags: [
+          ...(e2.flags ?? []),
+          {
+            code: "SECOND_READ_ADDED",
+            severity: "amber",
+            reasonEn: "Added during second-pass check — please confirm",
+            reasonBn: "দ্বিতীয় যাচাইয়ে নতুন পাওয়া গেছে — নিশ্চিত করুন",
+          },
+        ],
         reviewReason: [e2.reviewReason, "Added during second-pass check — please confirm"].filter(Boolean).join("; "),
       });
     }

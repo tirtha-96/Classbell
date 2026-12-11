@@ -1,10 +1,33 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import worker, { type Env } from "./worker";
+import {
+  BD_CORE_KNOWLEDGE,
+  BD_TYPE_MODULES,
+  CACHE_VERSION,
+  EXTRACTION_PROMPT,
+  MODEL_CONFIG,
+  RESPONSE_SCHEMA,
+  VERIFICATION_PROMPT,
+} from "./generated-spec";
+import {
+  buildRoutineCacheKey,
+  computeHintsHash,
+  computeSpecCacheVersion,
+  sha256HexFromString,
+} from "./generated-cache-key";
 
 class MemoryCache {
   values = new Map<string, string>();
+  putCalls: Array<{ key: string; value: string; expirationTtl?: number }> = [];
+  failPutKeysStartingWith: string | null = null;
   async get(key: string) { return this.values.get(key) ?? null; }
-  async put(key: string, value: string) { this.values.set(key, value); }
+  async put(key: string, value: string, options?: { expirationTtl?: number }) {
+    if (this.failPutKeysStartingWith && key.startsWith(this.failPutKeysStartingWith)) {
+      throw new Error("KV daily write limit exceeded");
+    }
+    this.values.set(key, value);
+    this.putCalls.push({ key, value, expirationTtl: options?.expirationTtl });
+  }
   async delete(key: string) { this.values.delete(key); }
 }
 
@@ -69,8 +92,13 @@ function modelSuccess(subjectName = "Physics") {
   }), { status: 200 });
 }
 
-async function callWorker(env: Env, endpoint = "/v1/analyze-routine", body: unknown = requestBody) {
-  return worker.fetch(makeRequest(body, endpoint), env);
+async function callWorker(
+  env: Env,
+  endpoint = "/v1/analyze-routine",
+  body: unknown = requestBody,
+  ctx?: { waitUntil: (promise: Promise<unknown>) => void }
+) {
+  return worker.fetch(makeRequest(body, endpoint), env, ctx);
 }
 
 describe("Cloudflare Worker Gemini recovery and controls", () => {
@@ -156,38 +184,158 @@ describe("Cloudflare Worker Gemini recovery and controls", () => {
   it("reports upstream timeout without presenting an incomplete result", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => { throw new DOMException("timed out", "AbortError"); }));
     const response = await callWorker(testEnv());
-    const body = await response.json() as { error: string };
-    expect(response.status).toBe(502);
-    expect(body.error).toBe("UPSTREAM_TIMEOUT");
+    const body = await response.json() as { ok: boolean; code: string; retryable: boolean; detail?: string };
+    expect(response.status).toBe(504);
+    expect(body.ok).toBe(false);
+    expect(body.code).toBe("AI_UNAVAILABLE");
+    expect(body.retryable).toBe(true);
+    expect(body.detail).toBe("UPSTREAM_TIMEOUT");
   });
 
-  it("serves a cache hit without calling Gemini", async () => {
+  it("serves a cache hit without calling Gemini and returns cached: true", async () => {
     const cache = new MemoryCache();
-    const keyInput = JSON.stringify({
-      mode: "extract",
-      hint: "weekly",
-      images: ["image/png:c3ludGhldGlj"],
-      prev: null,
-    });
-    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(keyInput));
-    const hash = Array.from(new Uint8Array(digest)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
-    cache.values.set(`result:${hash}`, JSON.stringify({ modelUsed: "cached-model", result: { entries: [] } }));
+    const imageHash = await sha256HexFromString("image/png:c3ludGhldGlj");
+    const hintsHash = await computeHintsHash(null, requestBody.routineTypeHint);
+    const cacheKey = buildRoutineCacheKey(CACHE_VERSION, imageHash, hintsHash);
+    cache.values.set(cacheKey, JSON.stringify({ modelUsed: "cached-model", result: { entries: [] } }));
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
     const response = await callWorker(testEnv(cache));
+    const body = await response.json() as { cached: boolean; modelUsed: string };
     expect(response.headers.get("X-ClassBell-Cache")).toBe("HIT");
+    expect(body.cached).toBe(true);
+    expect(body.modelUsed).toBe("cached-model");
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("rejects scans after the per-install daily quota is exhausted", async () => {
+  it("writes only validated JSON results to KV with 60-day TTL via waitUntil and excludes images", async () => {
     const cache = new MemoryCache();
-    cache.values.set("quota:install:2026-12-08:test-install", "15");
+    const pendingWaits: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => { pendingWaits.push(p); } };
+    vi.stubGlobal("fetch", vi.fn(async () => modelSuccess("Chemistry")));
+
+    const response = await callWorker(
+      testEnv(cache),
+      "/v1/analyze-routine",
+      { ...requestBody, imageHash: "a".repeat(64) },
+      ctx
+    );
+    const body = await response.json() as { cached: boolean; result: { entries: unknown[] } };
+    await Promise.all(pendingWaits);
+
+    expect(response.status).toBe(200);
+    expect(body.cached).toBe(false);
+    const hintsHash = await computeHintsHash(null, requestBody.routineTypeHint);
+    const expectedKey = buildRoutineCacheKey(CACHE_VERSION, "a".repeat(64), hintsHash);
+    const resultWrite = cache.putCalls.find((c) => c.key === expectedKey);
+    expect(resultWrite).toBeDefined();
+    expect(resultWrite?.expirationTtl).toBe(60 * 60 * 24 * 60);
+    expect(resultWrite?.value).not.toContain("c3ludGhldGlj");
+    expect(resultWrite?.value).toContain("Chemistry");
+  });
+
+  it("does not cache results that fail validator checks", async () => {
+    const cache = new MemoryCache();
+    const pendingWaits: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => { pendingWaits.push(p); } };
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [{
+              finishReason: "STOP",
+              content: { parts: [{ text: JSON.stringify({ documentType: "not_a_routine", entries: [] }) }] },
+            }],
+          }),
+          { status: 200 }
+        )
+      )
+    );
+
+    const response = await callWorker(
+      testEnv(cache),
+      "/v1/analyze-routine",
+      { ...requestBody, imageHash: "b".repeat(64) },
+      ctx
+    );
+    await Promise.all(pendingWaits);
+
+    expect(response.status).toBe(200);
+    expect(cache.putCalls.some((c) => c.key.startsWith("rc:"))).toBe(false);
+  });
+
+  it("continues and returns 200 when KV result cache write fails (e.g. daily write limit)", async () => {
+    const cache = new MemoryCache();
+    cache.failPutKeysStartingWith = "rc:";
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const pendingWaits: Promise<unknown>[] = [];
+    const ctx = { waitUntil: (p: Promise<unknown>) => { pendingWaits.push(p); } };
+    vi.stubGlobal("fetch", vi.fn(async () => modelSuccess("Biology")));
+
+    const response = await callWorker(
+      testEnv(cache),
+      "/v1/analyze-routine",
+      { ...requestBody, imageHash: "c".repeat(64) },
+      ctx
+    );
+    await Promise.all(pendingWaits);
+    const body = await response.json() as { cached: boolean; result: { entries: Array<{ subjectName: string }> } };
+
+    expect(response.status).toBe(200);
+    expect(body.cached).toBe(false);
+    expect(body.result.entries[0].subjectName).toBe("Biology");
+    expect(warnSpy).toHaveBeenCalled();
+  });
+
+  it("changes CACHE_VERSION automatically when prompts, schema, knowledge modules, or model names change", async () => {
+    const knowledgeModules = { core: BD_CORE_KNOWLEDGE, modules: BD_TYPE_MODULES };
+    const base = await computeSpecCacheVersion({
+      extractionPrompt: EXTRACTION_PROMPT,
+      verificationPrompt: VERIFICATION_PROMPT,
+      schema: RESPONSE_SCHEMA,
+      models: [MODEL_CONFIG.roles.call1, MODEL_CONFIG.roles.call2],
+      knowledgeModules,
+    });
+    expect(base).toBe(CACHE_VERSION);
+
+    const changedPrompt = await computeSpecCacheVersion({
+      extractionPrompt: `${EXTRACTION_PROMPT}\nExtra rule`,
+      verificationPrompt: VERIFICATION_PROMPT,
+      schema: RESPONSE_SCHEMA,
+      models: [MODEL_CONFIG.roles.call1, MODEL_CONFIG.roles.call2],
+      knowledgeModules,
+    });
+    const changedModel = await computeSpecCacheVersion({
+      extractionPrompt: EXTRACTION_PROMPT,
+      verificationPrompt: VERIFICATION_PROMPT,
+      schema: RESPONSE_SCHEMA,
+      models: ["other-model", MODEL_CONFIG.roles.call2],
+      knowledgeModules,
+    });
+    expect(changedPrompt).not.toBe(base);
+    expect(changedModel).not.toBe(base);
+  });
+
+  it("rejects scans after the per-install daily quota is exhausted and returns UTC resetAt", async () => {
+    const utcToday = new Date().toISOString().slice(0, 10);
+    const cache = new MemoryCache();
+    cache.values.set(`quota:install:${utcToday}:test-install`, "15");
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
     const response = await callWorker(testEnv(cache));
-    const body = await response.json() as { error: string };
+    const body = await response.json() as {
+      ok: boolean;
+      code: string;
+      retryable: boolean;
+      resetAt?: string;
+    };
     expect(response.status).toBe(429);
-    expect(body.error).toBe("DAILY_LIMIT_REACHED");
+    expect(body.ok).toBe(false);
+    expect(body.code).toBe("DAILY_CAP_REACHED");
+    expect(body.retryable).toBe(false);
+    expect(body.resetAt).toMatch(/^\d{4}-\d{2}-\d{2}T00:00:00\.000Z$/);
+    expect(Date.parse(body.resetAt!)).toBeGreaterThan(Date.now());
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -195,10 +343,45 @@ describe("Cloudflare Worker Gemini recovery and controls", () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
     const response = await callWorker({ ...testEnv(), DISABLE_AI: "true" });
-    const body = await response.json() as { error: string };
+    const body = await response.json() as { ok: boolean; code: string; retryable: boolean };
     expect(response.status).toBe(503);
-    expect(body.error).toBe("AI_DISABLED");
+    expect(body.ok).toBe(false);
+    expect(body.code).toBe("AI_DISABLED");
+    expect(body.retryable).toBe(false);
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("maps Gemini 401/403 responses to 503 AI_UNAVAILABLE without retrying", async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response('{"error":{"code":401,"message":"API key not valid","status":"UNAUTHENTICATED"}}', {
+        status: 401,
+      })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const response = await callWorker(testEnv());
+    const body = await response.json() as { ok: boolean; code: string; retryable: boolean };
+    expect(response.status).toBe(503);
+    expect(body.ok).toBe(false);
+    expect(body.code).toBe("AI_UNAVAILABLE");
+    expect(body.retryable).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("maps Gemini 429 RESOURCE_EXHAUSTED responses to 429 QUOTA_EXHAUSTED", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        new Response('{"error":{"code":429,"message":"Quota exceeded","status":"RESOURCE_EXHAUSTED"}}', {
+          status: 429,
+        })
+      )
+    );
+    const response = await callWorker(testEnv());
+    const body = await response.json() as { ok: boolean; code: string; retryable: boolean };
+    expect(response.status).toBe(429);
+    expect(body.ok).toBe(false);
+    expect(body.code).toBe("QUOTA_EXHAUSTED");
+    expect(body.retryable).toBe(false);
   });
 
   it("supports APP_SECRET_PREVIOUS during secret rotation overlap and rejects invalid secrets", async () => {
@@ -254,21 +437,49 @@ describe("Cloudflare Worker Gemini recovery and controls", () => {
     expect(spaResp.headers.get("Access-Control-Allow-Origin")).toBe("https://classbell.pages.dev");
   });
 
-  it("enforces GLOBAL_DAILY_CAP with friendly try-tomorrow/own-key message", async () => {
+  it("enforces GLOBAL_DAILY_CAP using UTC day with resetAt timestamp and friendly message", async () => {
+    const utcToday = new Date().toISOString().slice(0, 10);
     const cache = new MemoryCache();
-    cache.values.set("quota:global:2026-12-08", "2");
+    cache.values.set(`quota:global:${utcToday}`, "2");
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    const response = await callWorker(testEnv(cache, { GLOBAL_DAILY_CAP: "2" }));
-    const body = await response.json() as { error: string; message: string };
+    // Even if client sends a different local date in body.today, Worker counts by UTC day
+    const response = await callWorker(
+      testEnv(cache, { GLOBAL_DAILY_CAP: "2" }),
+      "/v1/analyze-routine",
+      { ...requestBody, today: "2099-01-01" }
+    );
+    const body = await response.json() as {
+      ok: boolean;
+      code: string;
+      retryable: boolean;
+      message: string;
+      resetAt?: string;
+    };
     expect(response.status).toBe(429);
-    expect(body.error).toBe("DAILY_GLOBAL_LIMIT_REACHED");
+    expect(body.ok).toBe(false);
+    expect(body.code).toBe("DAILY_CAP_REACHED");
+    expect(body.retryable).toBe(false);
+    expect(body.resetAt).toMatch(/^\d{4}-\d{2}-\d{2}T00:00:00\.000Z$/);
+    const expectedNextUtc = new Date(
+      Date.UTC(
+        new Date().getUTCFullYear(),
+        new Date().getUTCMonth(),
+        new Date().getUTCDate() + 1,
+        0,
+        0,
+        0,
+        0
+      )
+    ).toISOString();
+    expect(body.resetAt).toBe(expectedNextUtc);
     expect(body.message).toMatch(/try again tomorrow/i);
     expect(body.message).toMatch(/own Gemini API key/i);
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("protects /admin/stats with ADMIN_TOKEN and returns aggregate counters only", async () => {
+    const utcToday = new Date().toISOString().slice(0, 10);
     const cache = new MemoryCache();
     let callCount = 0;
     vi.stubGlobal("fetch", vi.fn(async () => {
@@ -284,11 +495,11 @@ describe("Cloudflare Worker Gemini recovery and controls", () => {
       env
     );
 
-    const unauthorized = await worker.fetch(new Request("https://classbell.test/admin/stats?date=2026-12-08"), env);
+    const unauthorized = await worker.fetch(new Request(`https://classbell.test/admin/stats?date=${utcToday}`), env);
     expect(unauthorized.status).toBe(401);
 
     const authorized = await worker.fetch(
-      new Request("https://classbell.test/admin/stats?date=2026-12-08", {
+      new Request(`https://classbell.test/admin/stats?date=${utcToday}`, {
         headers: { Authorization: "Bearer admin-secret" },
       }),
       env
@@ -308,5 +519,87 @@ describe("Cloudflare Worker Gemini recovery and controls", () => {
     expect(stats.successRate).toBe(0.5);
     expect(stats.avgCallsPerAnalysis).toBe(1);
     expect(Object.keys(stats.perModelFailures).length).toBeGreaterThan(0);
+  });
+
+  it("allows overriding call1 and call2 Gemini model names via env vars", async () => {
+    const calledUrls: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      calledUrls.push(String(input));
+      return modelSuccess("Math");
+    }));
+    const env = testEnv(new MemoryCache(), {
+      GEMINI_MODEL_CALL1: "custom-stable-flash",
+      GEMINI_MODEL_CALL2: "custom-stable-lite",
+    });
+
+    const res1 = await callWorker(env, "/v1/analyze-routine", requestBody);
+    const body1 = await res1.json() as { modelUsed: string };
+    expect(res1.status).toBe(200);
+    expect(body1.modelUsed).toBe("custom-stable-flash");
+
+    const res2 = await callWorker(env, "/v1/verify-routine", {
+      ...requestBody,
+      previousJson: { documentType: "weekly_class_routine", entries: [] },
+    });
+    const body2 = await res2.json() as { modelUsed: string };
+    expect(res2.status).toBe(200);
+    expect(body2.modelUsed).toBe("custom-stable-lite");
+    expect(calledUrls[0]).toContain("/models/custom-stable-flash:generateContent");
+    expect(calledUrls[1]).toContain("/models/custom-stable-lite:generateContent");
+  });
+
+  it("skips Call 2 verification when today's usage exceeds 70% of GLOBAL_DAILY_CAP", async () => {
+    const utcToday = new Date().toISOString().slice(0, 10);
+    const cache = new MemoryCache();
+    cache.values.set(`quota:global:${utcToday}`, "7");
+    const fetchMock = vi.fn(async () => modelSuccess("Physics"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const env = testEnv(cache, { GLOBAL_DAILY_CAP: "10" });
+    // This Call 1 brings global usage to 8 / 10 (80% > 70%)
+    const res1 = await callWorker(env, "/v1/analyze-routine", requestBody);
+    const body1 = await res1.json() as { verifyAllowed: boolean };
+    expect(res1.status).toBe(200);
+    expect(body1.verifyAllowed).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+
+    // Calling /v1/verify-routine directly skips without calling Gemini
+    const res2 = await callWorker(env, "/v1/verify-routine", {
+      ...requestBody,
+      previousJson: { documentType: "weekly_class_routine", entries: [] },
+    });
+    const body2 = await res2.json() as { skipped: boolean; reason: string; result: unknown };
+    expect(res2.status).toBe(200);
+    expect(body2.skipped).toBe(true);
+    expect(body2.reason).toBe("GLOBAL_CAP_THRESHOLD");
+    expect(body2.result).toBeNull();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("configures Call 2 quota policy via CALL2_MAX_CAP_PERCENT env var", async () => {
+    const utcToday = new Date().toISOString().slice(0, 10);
+    const cache = new MemoryCache();
+    cache.values.set(`quota:global:${utcToday}`, "4");
+    const fetchMock = vi.fn(async () => modelSuccess("Physics"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    // Cap=10, CALL2_MAX_CAP_PERCENT=40 -> threshold=4; next call is 5 (50% > 40%) -> disallow Call 2
+    const env = testEnv(cache, { GLOBAL_DAILY_CAP: "10", CALL2_MAX_CAP_PERCENT: "40" });
+    const res = await callWorker(env, "/v1/analyze-routine", requestBody);
+    const body = await res.json() as { verifyAllowed: boolean };
+    expect(res.status).toBe(200);
+    expect(body.verifyAllowed).toBe(false);
+
+    // Disabled policy ("off") skips /v1/verify-routine even at 0 usage
+    const offRes = await callWorker(
+      testEnv(new MemoryCache(), { CALL2_MAX_CAP_PERCENT: "off" }),
+      "/v1/verify-routine",
+      { ...requestBody, previousJson: { documentType: "weekly_class_routine", entries: [] } }
+    );
+    const offBody = await offRes.json() as { skipped: boolean; verifyAllowed: boolean };
+    expect(offRes.status).toBe(200);
+    expect(offBody.skipped).toBe(true);
+    expect(offBody.verifyAllowed).toBe(false);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

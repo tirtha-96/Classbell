@@ -1,8 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Home, Layers, Plus, Settings, ShieldCheck } from "lucide-react";
 import { ClassBellWebViews } from "./components/ClassBellWebViews";
-import { CrShareModal } from "./components/CrShareModal";
-import { GoogleSignInButton } from "./components/GoogleSignInButton";
 import {
   FullScreenClassAlert,
   HeadsUpNotificationCard,
@@ -10,7 +8,7 @@ import {
 import { OfflineIndicator, PWAInstallButton } from "./components/PWAInstallButton";
 import {
   getGoogleAuthSession,
-  getGoogleProjectId,
+  isGoogleOAuthConfigured,
   signInWithGoogle,
   signOutGoogle,
   subscribeGoogleAuth,
@@ -23,39 +21,117 @@ import type {
   PendingReviewState,
   Routine,
   RoutineType,
+  ScanUserHints,
   UserSettings,
+  ValidationFlag,
 } from "./types/classbell";
+import type { RawExtractedRoutine } from "../shared/routineValidator";
+import { normalizeScanHints } from "../shared/bd-knowledge";
+import { formatDigits, STRINGS } from "./utils/i18n";
+import { readSafeLocalStorageArray, readSafeLocalStorageObject } from "./utils/safeLocalStorage";
+import { ERROR_CODES } from "../shared/errorCodes";
 import {
-  applyVerificationCorrections,
-  diffExtractionCalls,
-  type RawExtractedRoutine,
-  validateExtractedRoutine,
-} from "../shared/routineValidator";
-import { STRINGS } from "./utils/i18n";
+  buildRoutineCacheKey,
+  computeFilesSha256BeforeEncode,
+  computeHintsHash,
+  computeSpecCacheVersion,
+  hashOrderedFileHashes,
+  sha256HexFromString,
+} from "../shared/cacheKey";
+import {
+  clearRoutineResultCache,
+  getCachedRoutineResult,
+  putCachedRoutineResult,
+} from "./utils/routineCacheDb";
+import {
+  clearOfflineQueue,
+  enqueueOfflineUpload,
+  isQuotaExceededError,
+  migrateAndLoadOfflineQueue,
+  OfflineQueueQuotaError,
+  removeOfflineUpload,
+  type OfflineQueuedUpload,
+} from "./utils/offlineQueueDb";
+import {
+  buildScanErrorPresentation,
+  clearAiPaused,
+  isAiPaused,
+  markAiPausedForError,
+  shouldAutoRetryOfflineQueue,
+  type ScanErrorPresentation,
+} from "./utils/aiPauseState";
 import {
   decodeCrRoutineInput,
+  defaultWeekStartForInstitution,
+  getDateIsoInTimeZone,
   matchesSectionAndGroup,
   parseFullBackupJson,
   preprocessImageFile,
 } from "./utils/routineEngine";
+import {
+  deleteUserGeminiKey,
+  getUserGeminiKey,
+  saveUserGeminiKey,
+} from "./utils/byokKeyDb";
+import {
+  createWebAlarmScheduler,
+  type WebAlarmSchedulerHandle,
+} from "./utils/webAlarmScheduler";
 
-const OFFLINE_QUEUE_KEY = "classbell_offline_queue_v1";
-
-interface OfflineQueuedUpload {
-  id: string;
-  images: Array<{ mimeType: string; base64: string }>;
-  photoUrls: string[];
-  typeHint: "auto" | RoutineType;
-  keepPhoto: boolean;
-  createdAt: number;
-}
+const LazyCrShareModal = lazy(() =>
+  import("./components/CrShareModal").then((m) => ({ default: m.CrShareModal }))
+);
+const LazyGoogleSignInButton = lazy(() =>
+  import("./components/GoogleSignInButton").then((m) => ({ default: m.GoogleSignInButton }))
+);
 
 const STORAGE_KEYS = {
   routines: "classbell_routines_v1",
   entries: "classbell_entries_v1",
   skipped: "classbell_skipped_v1",
   settings: "classbell_settings_v1",
+  scanHints: "classbell_scan_hints_v1",
 };
+
+const HINT_SYNONYM_GROUPS: string[][] = [
+  ["বিজ্ঞান", "science", "sci"],
+  ["মানবিক", "humanities", "arts", "hum"],
+  ["ব্যবসায় শিক্ষা", "business studies", "business", "commerce", "bus"],
+  ["প্রভাতি", "morning", "1st shift", "first shift", "1st"],
+  ["দিবা", "day", "2nd shift", "second shift", "2nd"],
+  ["সন্ধ্যাকালীন", "evening", "night"],
+];
+
+function matchHintFilterValues(detected: string[], hintValues: Array<string | undefined>): string[] {
+  if (detected.length <= 1) return [];
+  const cleanHints = hintValues
+    .map((h) => (h ?? "").trim().toLowerCase())
+    .filter(Boolean);
+  if (cleanHints.length === 0) return [];
+
+  const expanded = new Set<string>();
+  for (const h of cleanHints) {
+    expanded.add(h);
+    for (const grp of HINT_SYNONYM_GROUPS) {
+      if (grp.some((term) => h.includes(term) || term.includes(h))) {
+        for (const term of grp) expanded.add(term);
+      }
+    }
+  }
+
+  const matched = detected.filter((item) => {
+    const low = item.trim().toLowerCase();
+    if (!low) return false;
+    for (const tok of expanded) {
+      if (low === tok) return true;
+      if (tok.length >= 2 && (low.includes(tok) || tok.includes(low))) return true;
+    }
+    return false;
+  });
+
+  // Only pre-select if it genuinely narrows the list
+  return matched.length > 0 && matched.length < detected.length ? matched : [];
+}
 
 const DEFAULT_SETTINGS: UserSettings = {
   language: "en",
@@ -75,6 +151,8 @@ const DEFAULT_SETTINGS: UserSettings = {
   examRingtoneId: "builtin:exam_alert_tone",
   selectedAlarmCourseKeys: [],
   biweeklyWeekAStartDate: null,
+  weekStartDay: "SAT",
+  weekStartDayExplicit: false,
   clockAppFirstClassEnabled: false,
   snoozeMinutes: 5,
   vacationModeEnabled: false,
@@ -96,43 +174,24 @@ const DEFAULT_SETTINGS: UserSettings = {
 };
 
 export default function App() {
-  const [routines, setRoutines] = useState<Routine[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEYS.routines);
-      return raw ? (JSON.parse(raw) as Routine[]) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [routines, setRoutines] = useState<Routine[]>(() =>
+    readSafeLocalStorageArray<Routine>(STORAGE_KEYS.routines, [])
+  );
 
-  const [entries, setEntries] = useState<ClassEntry[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEYS.entries);
-      return raw ? (JSON.parse(raw) as ClassEntry[]) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [entries, setEntries] = useState<ClassEntry[]>(() =>
+    readSafeLocalStorageArray<ClassEntry>(STORAGE_KEYS.entries, [])
+  );
 
-  const [skippedList, setSkippedList] = useState<string[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEYS.skipped);
-      return raw ? (JSON.parse(raw) as string[]) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [skippedList, setSkippedList] = useState<string[]>(() =>
+    readSafeLocalStorageArray<string>(STORAGE_KEYS.skipped, [])
+  );
 
-  const [settings, setSettings] = useState<UserSettings>(() => {
-    try {
-      const raw = localStorage.getItem(STORAGE_KEYS.settings);
-      return raw
-        ? { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<UserSettings>) }
-        : DEFAULT_SETTINGS;
-    } catch {
-      return DEFAULT_SETTINGS;
-    }
-  });
+  const [settings, setSettings] = useState<UserSettings>(() =>
+    readSafeLocalStorageObject<UserSettings>(STORAGE_KEYS.settings, DEFAULT_SETTINGS)
+  );
+  const [scanHints, setScanHints] = useState<ScanUserHints>(() =>
+    readSafeLocalStorageObject<ScanUserHints>(STORAGE_KEYS.scanHints, {})
+  );
 
   const [screen, setScreen] = useState<MobileScreen>("home");
   const [analyzingStep, setAnalyzingStep] = useState(0);
@@ -142,11 +201,22 @@ export default function App() {
     photoUrls: string[];
     typeHint: "auto" | RoutineType;
     keepPhoto: boolean;
+    imageHash?: string;
+    hints?: ScanUserHints;
   } | null>(null);
 
   const [popupEntry, setPopupEntry] = useState<ClassEntry | null>(null);
   const [alarmEntry, setAlarmEntry] = useState<ClassEntry | null>(null);
-  const [analysisError, setAnalysisError] = useState<string | null>(null);
+  const [analysisError, setAnalysisError] = useState<ScanErrorPresentation | null>(null);
+  const [smallImageWarning, setSmallImageWarning] = useState<{
+    images: Array<{ mimeType: string; base64: string }>;
+    photoUrls: string[];
+    typeHint: "auto" | RoutineType;
+    keepPhoto: boolean;
+    dims: string;
+    imageHash?: string;
+    hints?: ScanUserHints;
+  } | null>(null);
   const [googleSession, setGoogleSession] = useState<GoogleAuthSession | null>(() =>
     getGoogleAuthSession()
   );
@@ -163,17 +233,57 @@ export default function App() {
   } | null>(null);
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
-  const [offlineQueue, setOfflineQueue] = useState<OfflineQueuedUpload[]>(() => {
-    try {
-      const raw = localStorage.getItem(OFFLINE_QUEUE_KEY);
-      return raw ? (JSON.parse(raw) as OfflineQueuedUpload[]) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [offlineQueue, setOfflineQueue] = useState<OfflineQueuedUpload[]>([]);
+  const [userGeminiKey, setUserGeminiKey] = useState<string | null>(null);
+
+  const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     return subscribeGoogleAuth(setGoogleSession);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void getUserGeminiKey()
+      .then((k) => {
+        if (active) setUserGeminiKey(k);
+      })
+      .catch(() => {
+        // IndexedDB may be unavailable in private browsing
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void migrateAndLoadOfflineQueue()
+      .then(({ items, quotaExceeded }) => {
+        if (!active) return;
+        setOfflineQueue(items);
+        if (quotaExceeded) {
+          showToast(
+            settings.language === "bn"
+              ? "ডিভাইসের স্টোরেজ প্রায় পূর্ণ — পুরোনো কিছু অফলাইন স্ক্যান বাদ দেওয়া হয়েছে।"
+              : "Device storage is nearly full; older queued scans could not be migrated."
+          );
+        }
+      })
+      .catch(() => {
+        // Ignore IndexedDB unavailability on startup
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -183,12 +293,18 @@ export default function App() {
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEYS.routines, JSON.stringify(routines));
-    } catch {
+    } catch (err) {
       try {
         const stripped = routines.map((r) => ({ ...r, keptPhotoDataUrl: null }));
         localStorage.setItem(STORAGE_KEYS.routines, JSON.stringify(stripped));
-      } catch {
-        // Ignore if storage is disabled
+      } catch (err2) {
+        if (isQuotaExceededError(err) || isQuotaExceededError(err2)) {
+          showToast(
+            settings.language === "bn"
+              ? "ডিভাইসের স্টোরেজ পূর্ণ। ব্যাকআপ ডাউনলোড করে অপ্রয়োজনীয় রুটিন মুছুন।"
+              : "Device storage quota is full. Export a backup or delete unused routines."
+          );
+        }
       }
     }
   }, [routines]);
@@ -213,26 +329,44 @@ export default function App() {
       // Ignore storage quota errors
     }
   }, [settings]);
-
   useEffect(() => {
     try {
-      localStorage.setItem(OFFLINE_QUEUE_KEY, JSON.stringify(offlineQueue));
+      const normalized = normalizeScanHints(scanHints);
+      if (normalized) {
+        localStorage.setItem(STORAGE_KEYS.scanHints, JSON.stringify(normalized));
+      } else {
+        localStorage.removeItem(STORAGE_KEYS.scanHints);
+      }
     } catch {
       // Ignore storage quota errors
     }
-  }, [offlineQueue]);
+  }, [scanHints]);
 
   useEffect(() => {
     const onBackOnline = () => {
-      if (offlineQueue.length > 0) {
+      if (
+        shouldAutoRetryOfflineQueue({
+          queueLength: offlineQueue.length,
+          hasOwnKey: Boolean(userGeminiKey),
+        })
+      ) {
         const next = offlineQueue[0];
-        setOfflineQueue((prev) => prev.slice(1));
-        void runGeminiExtraction(next.images, next.photoUrls, next.typeHint, next.keepPhoto);
+        void removeOfflineUpload(next.id)
+          .then(setOfflineQueue)
+          .catch(() => setOfflineQueue((prev) => prev.filter((q) => q.id !== next.id)));
+        void runGeminiExtraction(
+          next.images,
+          next.photoUrls,
+          next.typeHint,
+          next.keepPhoto,
+          next.imageHash,
+          { hintsOverride: next.scanHints ?? undefined }
+        );
       }
     };
     window.addEventListener("online", onBackOnline);
     return () => window.removeEventListener("online", onBackOnline);
-  }, [offlineQueue]);
+  }, [offlineQueue, userGeminiKey]);
 
   useEffect(() => {
     if (window.location.hash.includes("routine=")) {
@@ -241,20 +375,62 @@ export default function App() {
         setRoutines((prev) => [decoded.routine, ...prev]);
         setEntries((prev) => [...decoded.entries, ...prev]);
         setScreen("home");
-        showToast(`Imported "${decoded.routine.title}" offline!`);
-        window.history.replaceState(null, "", window.location.pathname);
+        showToast(
+          settings.language === "bn"
+            ? `অফলাইনে ইম্পোর্ট হয়েছে: "${decoded.routine.title}"`
+            : `Imported "${decoded.routine.title}" offline!`
+        );
       } catch {
-        // Ignore invalid hash
+        showToast(
+          settings.language === "bn"
+            ? "রুটিন লিংকটি অবৈধ বা খুব বড় — ইম্পোর্ট করা যায়নি।"
+            : "Invalid or oversized routine link — could not import."
+        );
+      } finally {
+        window.history.replaceState(null, "", window.location.pathname);
       }
     }
   }, []);
 
-  const showToast = (msg: string) => {
+  const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
-    window.setTimeout(() => setToastMessage(null), 3200);
-  };
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setToastMessage(null);
+      toastTimerRef.current = null;
+    }, 3200);
+  }, []);
+
+  const handleDismissAlarm = useCallback(() => setAlarmEntry(null), []);
+  const handleTriggerPopup = useCallback((entry: ClassEntry) => setPopupEntry(entry), []);
+  const handleTriggerAlarm = useCallback((entry: ClassEntry) => setAlarmEntry(entry), []);
 
   const skippedKeys = useMemo(() => new Set(skippedList), [skippedList]);
+  const googleOAuthConfigured = isGoogleOAuthConfigured();
+
+  // Live in-tab Web alarm & heads-up reminder scheduler (active while tab/PWA stays open)
+  const schedulerStateRef = useRef({ routines, entries, skippedKeys, settings });
+  const schedulerRef = useRef<WebAlarmSchedulerHandle | null>(null);
+
+  useEffect(() => {
+    const scheduler = createWebAlarmScheduler({
+      getState: () => schedulerStateRef.current,
+      onTriggerPopup: (entry) => setPopupEntry(entry),
+      onTriggerAlarm: (entry) => setAlarmEntry(entry),
+    });
+    schedulerRef.current = scheduler;
+    return () => {
+      scheduler.dispose();
+      schedulerRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    schedulerStateRef.current = { routines, entries, skippedKeys, settings };
+    schedulerRef.current?.recalculate();
+  }, [routines, entries, skippedKeys, settings]);
 
   const updateSettings = (patch: Partial<UserSettings>) => {
     setSettings((prev) => ({ ...prev, ...patch }));
@@ -294,8 +470,8 @@ export default function App() {
       } else {
         setGoogleAuthError(
           settings.language === "bn"
-            ? "AI Studio-র ডিফল্ট প্রজেক্ট (cultivated-river-08spf) Google-এর Testing মোডে থাকায় এবং আপনার অ্যাকাউন্টে সেটির IAM অনুমতি না থাকায় Google পপ-আপ ব্লক করতে পারে। নিজের Google Cloud প্রজেক্ট তৈরি করে Project ID দিলে অথবা নিচের Student Profile দিয়ে এখনই সাইন ইন করতে পারবেন।"
-            : "AI Studio's managed Cloud project (cultivated-river-08spf) restricts OAuth consent edits (missing oauthconfig.testusers.get). Use your own Google Cloud Project ID for public Google Sign-In, or sign in with your Student Profile below right now."
+            ? "Google সাইন ইন সম্পন্ন করা যায়নি। আপনি সাইন ইন ছাড়াই অথবা নিচের লোকাল প্রোফাইল ব্যবহার করে অ্যাপটি সম্পূর্ণ চালাতে পারবেন।"
+            : "Google Sign-In could not be completed. You can keep using ClassBell without signing in, or set a local student profile below."
         );
       }
       showToast(
@@ -331,16 +507,37 @@ export default function App() {
 
   const isUserSignedIn = () => Boolean(getGoogleAuthSession() || localUserSession);
 
+  const presentApiError = (
+    code: string | undefined,
+    status: number,
+    serverMessage: string,
+    usedUserKey = false,
+    options?: { resetAt?: string; skipPauseUpdate?: boolean }
+  ) => {
+    if (
+      !usedUserKey &&
+      !options?.skipPauseUpdate &&
+      (code === ERROR_CODES.DAILY_CAP_REACHED || code === ERROR_CODES.QUOTA_EXHAUSTED)
+    ) {
+      markAiPausedForError(code, { resetAt: options?.resetAt });
+    }
+    setAnalysisError(
+      buildScanErrorPresentation(code, status, serverMessage, settings.language, { usedUserKey })
+    );
+  };
+
   const analyzeViaWorker = async (
     workerBase: string,
     deviceId: string,
     today: string,
     preparedImages: Array<{ mimeType: string; base64: string }>,
     typeHint: "auto" | RoutineType,
-    signal: AbortSignal
+    signal: AbortSignal,
+    imageHash?: string,
+    activeHints?: ScanUserHints | null
   ): Promise<
     | { ok: true; data: Record<string, unknown> }
-    | { ok: false; status: number; message: string }
+    | { ok: false; status: number; code?: string; retryable?: boolean; resetAt?: string; message: string }
   > => {
     const res = await fetch(`${workerBase}/v1/analyze-routine`, {
       method: "POST",
@@ -351,7 +548,9 @@ export default function App() {
       signal,
       body: JSON.stringify({
         images: preparedImages,
+        ...(imageHash ? { imageHash } : {}),
         routineTypeHint: typeHint,
+        ...(activeHints ? { scanHints: activeHints } : {}),
         today,
       }),
     });
@@ -364,24 +563,33 @@ export default function App() {
       workerJson1 = {};
     }
 
-    if (!res.ok || workerJson1.fallbackRecommended || !workerJson1.result) {
+    if (!res.ok || workerJson1.ok === false || workerJson1.fallbackRecommended || !workerJson1.result) {
       return {
         ok: false,
         status: res.status,
+        code: typeof workerJson1.code === "string" ? workerJson1.code : typeof workerJson1.error === "string" ? workerJson1.error : undefined,
+        retryable: typeof workerJson1.retryable === "boolean" ? workerJson1.retryable : undefined,
+        resetAt: typeof workerJson1.resetAt === "string" ? workerJson1.resetAt : undefined,
         message: typeof workerJson1.message === "string" ? workerJson1.message : "",
       };
     }
 
+    const {
+      applyVerificationCorrections,
+      diffExtractionCalls,
+      validateExtractedRoutine,
+    } = await import("../shared/routineValidator");
+
     let rawExtracted = workerJson1.result as RawExtractedRoutine;
-    let validationReport = validateExtractedRoutine(rawExtracted, 50);
+    let validationReport = validateExtractedRoutine(rawExtracted, 50, { todayIso: today });
     let modelUsed = typeof workerJson1.modelUsed === "string" ? workerJson1.modelUsed : undefined;
 
     const shouldVerify =
-      validationReport.flaggedCount > 0 ||
-      ["exam_routine", "exam_schedule", "seat_plan"].includes(rawExtracted.documentType) ||
-      validationReport.entries.length >= 15 ||
-      validationReport.entries.some((e) => (e.confidence ?? 1) < 0.85) ||
-      preparedImages.length > 1;
+      workerJson1.verifyAllowed !== false &&
+      (validationReport.flaggedCount > 0 ||
+        ["exam_routine", "exam_schedule", "seat_plan"].includes(rawExtracted.documentType) ||
+        validationReport.entries.some((e) => (e.confidence ?? 1) < 0.85) ||
+        preparedImages.length > 1);
 
     if (shouldVerify) {
       try {
@@ -395,6 +603,7 @@ export default function App() {
           body: JSON.stringify({
             images: preparedImages,
             routineTypeHint: typeHint,
+            ...(activeHints ? { scanHints: activeHints } : {}),
             today,
             previousJson: rawExtracted,
           }),
@@ -406,7 +615,7 @@ export default function App() {
           };
           if (verifyJson.result) {
             const call2Raw = applyVerificationCorrections(verifyJson.result);
-            const verifiedReport = validateExtractedRoutine(call2Raw, 50);
+            const verifiedReport = validateExtractedRoutine(call2Raw, 50, { todayIso: today });
             const diffedEntries = diffExtractionCalls(
               validationReport.entries,
               verifiedReport.entries,
@@ -436,10 +645,12 @@ export default function App() {
     today: string,
     preparedImages: Array<{ mimeType: string; base64: string }>,
     typeHint: "auto" | RoutineType,
-    signal: AbortSignal
+    signal: AbortSignal,
+    imageHash?: string,
+    activeHints?: ScanUserHints | null
   ): Promise<
     | { ok: true; data: Record<string, unknown> }
-    | { ok: false; status: number; message: string }
+    | { ok: false; status: number; code?: string; retryable?: boolean; resetAt?: string; message: string }
   > => {
     const res = await fetch("/api/analyze-routine", {
       method: "POST",
@@ -450,7 +661,9 @@ export default function App() {
       signal,
       body: JSON.stringify({
         images: preparedImages,
+        ...(imageHash ? { imageHash } : {}),
         routineTypeHint: typeHint,
+        ...(activeHints ? { scanHints: activeHints } : {}),
         today,
         defaultDurationMinutes: 50,
       }),
@@ -464,10 +677,13 @@ export default function App() {
       parsed = {};
     }
 
-    if (!res.ok || parsed.fallbackRecommended || !parsed.extracted || !parsed.validationReport) {
+    if (!res.ok || parsed.ok === false || parsed.fallbackRecommended || !parsed.extracted || !parsed.validationReport) {
       return {
         ok: false,
         status: res.status,
+        code: typeof parsed.code === "string" ? parsed.code : typeof parsed.error === "string" ? parsed.error : undefined,
+        retryable: typeof parsed.retryable === "boolean" ? parsed.retryable : undefined,
+        resetAt: typeof parsed.resetAt === "string" ? parsed.resetAt : undefined,
         message: typeof parsed.message === "string" ? parsed.message : "",
       };
     }
@@ -479,9 +695,19 @@ export default function App() {
     preparedImages: Array<{ mimeType: string; base64: string }>,
     photoUrls: string[],
     typeHint: "auto" | RoutineType,
-    keepPhoto: boolean
+    keepPhoto: boolean,
+    precomputedImageHash?: string,
+    options?: { bypassUserKey?: boolean; hintsOverride?: ScanUserHints }
   ) => {
-    setLastAnalysisImages({ images: preparedImages, photoUrls, typeHint, keepPhoto });
+    const activeHints = normalizeScanHints(options?.hintsOverride ?? scanHints);
+    setLastAnalysisImages({
+      images: preparedImages,
+      photoUrls,
+      typeHint,
+      keepPhoto,
+      imageHash: precomputedImageHash,
+      hints: activeHints ?? undefined,
+    });
     setAnalysisError(null);
     setScreen("analyzing");
     setAnalyzingStep(0);
@@ -502,62 +728,141 @@ export default function App() {
     };
 
     try {
-      const today = new Date().toISOString().slice(0, 10);
+      const today = getDateIsoInTimeZone(new Date(), settings.timeZone);
       const workerBase = (import.meta.env.VITE_WORKER_BASE_URL || "").trim().replace(/\/$/, "");
       const deviceId = getOrCreateDeviceId();
 
+      const resolvedImageHash =
+        precomputedImageHash ||
+        (await hashOrderedFileHashes(
+          await Promise.all(
+            preparedImages.map((img) => sha256HexFromString(`${img.mimeType}:${img.base64}`))
+          )
+        ));
+      const {
+        EXTRACTION_PROMPT,
+        MODEL_CONFIG,
+        ROUTINE_RESPONSE_SCHEMA_DEF,
+        VERIFICATION_PROMPT,
+      } = await import("../shared/routine-config");
+      const { BD_CORE_KNOWLEDGE, BD_TYPE_MODULES } = await import("../shared/bd-knowledge");
+
+      const cacheVersion = await computeSpecCacheVersion({
+        extractionPrompt: EXTRACTION_PROMPT,
+        verificationPrompt: VERIFICATION_PROMPT,
+        schema: ROUTINE_RESPONSE_SCHEMA_DEF,
+        models: [MODEL_CONFIG.roles.call1, MODEL_CONFIG.roles.call2],
+        knowledgeModules: { core: BD_CORE_KNOWLEDGE, modules: BD_TYPE_MODULES },
+      });
+      const hintsHash = await computeHintsHash(
+        activeHints as Record<string, string | undefined> | null,
+        typeHint
+      );
+      const cacheKey = buildRoutineCacheKey(cacheVersion, resolvedImageHash, hintsHash);
+
       let data: Record<string, unknown> | null = null;
+      const localCacheHit = await getCachedRoutineResult(cacheKey);
+      if (localCacheHit) {
+        data = {
+          extracted: localCacheHit.extracted,
+          validationReport: localCacheHit.validationReport,
+          modelUsed: localCacheHit.modelUsed,
+          cached: true,
+        };
+      }
 
       if (!data) {
-        if (workerBase) {
-          const workerOutcome = await analyzeViaWorker(
-            workerBase,
-            deviceId,
+        const activeUserKey = options?.bypassUserKey
+          ? null
+          : userGeminiKey ?? (await getUserGeminiKey());
+
+        if (activeUserKey) {
+          const { analyzeRoutineDirectWithUserKey } = await import("./services/directGemini");
+          const directOutcome = await analyzeRoutineDirectWithUserKey({
+            apiKey: activeUserKey,
+            images: preparedImages,
             today,
-            preparedImages,
             typeHint,
-            controller.signal
-          );
-          if (!workerOutcome.ok) {
+            scanHints: activeHints,
+            signal: controller.signal,
+          });
+          if (!directOutcome.ok) {
             clearTimers();
-            setAnalysisError(
-              workerOutcome.message ||
-                (workerOutcome.status === 413
-                  ? settings.language === "bn"
-                    ? "ছবির সাইজ অনেক বড়। অনুগ্রহ করে ছোট ছবি বা স্ক্রিনশট দিন।"
-                    : "Image file is too large. Please try a screenshot or smaller photo."
-                  : settings.language === "bn"
-                  ? "সার্ভার এই মুহূর্তে ব্যস্ত আছে। আবার চেষ্টা করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
-                  : "Routine reader is temporarily busy. Please try again or enter classes manually.")
-            );
+            presentApiError(directOutcome.code, directOutcome.status, directOutcome.message, true);
             setScreen("add");
             return;
           }
-          data = workerOutcome.data;
+          data = directOutcome.data as unknown as Record<string, unknown>;
         } else {
-          const serverOutcome = await analyzeViaExpressServer(
-            deviceId,
-            today,
-            preparedImages,
-            typeHint,
-            controller.signal
-          );
-          if (!serverOutcome.ok) {
+          if (isAiPaused()) {
             clearTimers();
-            setAnalysisError(
-              serverOutcome.message ||
-                (serverOutcome.status === 413
-                  ? settings.language === "bn"
-                    ? "ছবির সাইজ অনেক বড়। অনুগ্রহ করে ছোট ছবি বা স্ক্রিনশট দিন।"
-                    : "Image file is too large. Please try a screenshot or smaller photo."
-                  : settings.language === "bn"
-                  ? "সার্ভার এই মুহূর্তে ব্যস্ত আছে। আবার চেষ্টা করুন অথবা ম্যানুয়ালি ক্লাস যোগ করুন।"
-                  : "Routine reader is temporarily busy. Please try again or enter classes manually.")
-            );
+            presentApiError(ERROR_CODES.DAILY_CAP_REACHED, 429, "", false, {
+              skipPauseUpdate: true,
+            });
             setScreen("add");
             return;
           }
-          data = serverOutcome.data;
+          if (workerBase) {
+            const workerOutcome = await analyzeViaWorker(
+              workerBase,
+              deviceId,
+              today,
+              preparedImages,
+              typeHint,
+              controller.signal,
+              resolvedImageHash,
+              activeHints
+            );
+            if (!workerOutcome.ok) {
+              clearTimers();
+              presentApiError(workerOutcome.code, workerOutcome.status, workerOutcome.message, false, {
+                resetAt: workerOutcome.resetAt,
+              });
+              setScreen("add");
+              return;
+            }
+            data = workerOutcome.data;
+          } else {
+            const serverOutcome = await analyzeViaExpressServer(
+              deviceId,
+              today,
+              preparedImages,
+              typeHint,
+              controller.signal,
+              resolvedImageHash,
+              activeHints
+            );
+            if (!serverOutcome.ok) {
+              clearTimers();
+              presentApiError(serverOutcome.code, serverOutcome.status, serverOutcome.message, false, {
+                resetAt: serverOutcome.resetAt,
+              });
+              setScreen("add");
+              return;
+            }
+            data = serverOutcome.data;
+          }
+        }
+
+        const candidateReport = data.validationReport as
+          | { entries?: unknown[]; isPhotoUnclear?: boolean; blockingCount?: number }
+          | undefined;
+        if (
+          data.extracted &&
+          candidateReport &&
+          Array.isArray(candidateReport.entries) &&
+          candidateReport.entries.length > 0 &&
+          !candidateReport.isPhotoUnclear &&
+          (candidateReport.blockingCount ?? 0) === 0
+        ) {
+          void putCachedRoutineResult({
+            key: cacheKey,
+            extracted: data.extracted as Record<string, unknown>,
+            validationReport: data.validationReport as Record<string, unknown>,
+            modelUsed: typeof data.modelUsed === "string" ? data.modelUsed : undefined,
+          }).catch(() => {
+            // Cache writes are best-effort
+          });
         }
       }
 
@@ -569,6 +874,7 @@ export default function App() {
         layout?: string | null;
         perspective?: string | null;
         title?: string | null;
+        ramadanDateRange?: string | null;
         sectionsDetected?: string[];
         batchesDetected?: string[];
         shiftsDetected?: string[];
@@ -583,11 +889,15 @@ export default function App() {
           examType?: string | null;
           dayOfWeek?: DayCode | null;
           date?: string | null;
+          rawDateText?: string | null;
+          notes?: string | null;
+          isDittoNormalized?: boolean;
           startMinutes: number;
           endMinutes: number;
           timeMissing?: boolean;
           isBlocking?: boolean;
           blockingReasons?: string[];
+          flags?: ValidationFlag[];
           subjectName?: string | null;
           subjectCode?: string | null;
           teacher?: string | null;
@@ -672,11 +982,15 @@ export default function App() {
         verdict: e.verdict ?? null,
         dayOfWeek: e.dayOfWeek ?? null,
         date: e.date ?? null,
+        rawDateText: e.rawDateText ?? null,
+        notes: e.notes ?? null,
+        isDittoNormalized: Boolean(e.isDittoNormalized),
         startMinutes: e.startMinutes,
         endMinutes: e.endMinutes,
         timeMissing: Boolean(e.timeMissing),
         isBlocking: Boolean(e.isBlocking),
         blockingReasons: Array.isArray(e.blockingReasons) ? e.blockingReasons : undefined,
+        flags: Array.isArray(e.flags) ? e.flags : undefined,
         pageIndex: typeof e.pageIndex === "number" ? e.pageIndex : 0,
         box2d: Array.isArray(e.box_2d) ? e.box_2d : null,
         needsConfirmation: Boolean(e.needsConfirmation),
@@ -708,6 +1022,18 @@ export default function App() {
         ])
       );
 
+      // Use user hints to pre-select matching filter chips on master routines containing many classes
+      const preselectedSections =
+        sections.length === 1
+          ? [sections[0]]
+          : matchHintFilterValues(sections, [activeHints?.section, activeHints?.classOrSemester]);
+      const preselectedBatches = matchHintFilterValues(batchesDetected, [
+        activeHints?.classOrSemester,
+        activeHints?.section,
+      ]);
+      const preselectedShifts = matchHintFilterValues(shiftsDetected, [activeHints?.shift]);
+      const preselectedStreams = matchHintFilterValues(streamsDetected, [activeHints?.group]);
+
       const isExamDoc =
         extracted.documentType === "exam_routine" ||
         extracted.documentType === "exam_schedule" ||
@@ -718,26 +1044,34 @@ export default function App() {
           extracted.title ||
           (isExamDoc
             ? extracted.documentType === "seat_plan"
-              ? "Scanned Seat Plan"
+              ? settings.language === "bn"
+                ? "স্ক্যান করা সিট প্ল্যান"
+                : "Scanned Seat Plan"
+              : settings.language === "bn"
+              ? "স্ক্যান করা পরীক্ষার রুটিন"
               : "Scanned Exam Schedule"
+            : settings.language === "bn"
+            ? "স্ক্যান করা ক্লাস রুটিন"
             : "Scanned Class Routine"),
         type: isExamDoc ? "exam" : "weekly",
         documentType: extracted.documentType,
-        institutionType: extracted.institutionType ?? null,
+        institutionType: extracted.institutionType ?? activeHints?.institutionType ?? null,
         layout: extracted.layout ?? null,
         perspective: extracted.perspective ?? null,
         sectionsDetected: sections,
-        selectedSections: sections.length === 1 ? [sections[0]] : [],
+        selectedSections: preselectedSections,
         availableGroups: report.availableGroups,
         selectedGroups: [],
         workingDaysDetected: report.workingDaysDetected,
         batchesDetected,
         shiftsDetected,
         streamsDetected,
-        selectedBatches: [],
-        selectedShifts: [],
-        selectedStreams: [],
+        selectedBatches: preselectedBatches,
+        selectedShifts: preselectedShifts,
+        selectedStreams: preselectedStreams,
         rollNumber: "",
+        ramadanDateRange: extracted.ramadanDateRange ?? null,
+        scanHints: activeHints,
         warnings: Array.from(
           new Set([...(report.warnings ?? []), ...(extracted.warnings ?? []), ...(extracted.documentIssues ?? [])])
         ),
@@ -756,27 +1090,46 @@ export default function App() {
       window.clearTimeout(stepTimer2);
       window.clearTimeout(stepTimer3);
       if (typeof navigator !== "undefined" && !navigator.onLine) {
-        setOfflineQueue((prev) => [
-          ...prev.slice(-3),
-          {
-            id: `q-${Date.now()}`,
-            images: preparedImages,
-            photoUrls,
-            typeHint,
-            keepPhoto,
-            createdAt: Date.now(),
-          },
-        ]);
-        setAnalysisError(
-          settings.language === "bn"
-            ? "আপনি অফলাইনে আছেন। রুটিনটি কিউয়ে রাখা হয়েছে — ইন্টারনেট এলে স্বয়ংক্রিয়ভাবে বিশ্লেষণ হবে।"
-            : "You are offline. Your scan has been queued and will analyze automatically when internet returns."
-        );
+        const queuedItem: OfflineQueuedUpload = {
+          id: `q-${Date.now()}`,
+          images: preparedImages,
+          photoUrls,
+          typeHint,
+          keepPhoto,
+          createdAt: Date.now(),
+          ...(precomputedImageHash ? { imageHash: precomputedImageHash } : {}),
+          ...(activeHints ? { scanHints: activeHints } : {}),
+        };
+        try {
+          const updated = await enqueueOfflineUpload(queuedItem);
+          setOfflineQueue(updated);
+          presentApiError(ERROR_CODES.NETWORK_OFFLINE, 0, "");
+        } catch (queueErr) {
+          if (queueErr instanceof OfflineQueueQuotaError || isQuotaExceededError(queueErr)) {
+            setAnalysisError(
+              buildScanErrorPresentation(
+                undefined,
+                0,
+                settings.language === "bn"
+                  ? "ডিভাইসের স্টোরেজ পূর্ণ থাকায় ছবিটি অফলাইনে সংরক্ষণ করা যায়নি। ইন্টারনেট চালু করে স্ক্যান করুন বা ম্যানুয়ালি যোগ করুন।"
+                  : "Your device storage is full, so this scan could not be saved offline. Free up space, reconnect, or add classes manually.",
+                settings.language
+              )
+            );
+          } else {
+            presentApiError(ERROR_CODES.NETWORK_OFFLINE, 0, "");
+          }
+        }
       } else {
         setAnalysisError(
-          settings.language === "bn"
-            ? "রুটিন পড়তে সময় বেশি লাগছে বা সংযোগ বিচ্ছিন্ন হয়েছে। আবার চেষ্টা করুন।"
-            : "Routine analysis timed out or lost connection. Tap Try again or enter classes manually."
+          buildScanErrorPresentation(
+            undefined,
+            0,
+            settings.language === "bn"
+              ? "রুটিন পড়তে সময় বেশি লাগছে বা সংযোগ বিচ্ছিন্ন হয়েছে। আবার চেষ্টা করুন।"
+              : "Routine analysis timed out or lost connection. Tap Try again or enter classes manually.",
+            settings.language
+          )
         );
       }
       setScreen("add");
@@ -788,58 +1141,62 @@ export default function App() {
     typeHint: "auto" | RoutineType,
     keepPhoto: boolean
   ) => {
-    if (!isUserSignedIn()) {
-      showToast(
-        settings.language === "bn"
-          ? "রুটিন যোগ করার আগে সাইন ইন করুন"
-          : "Please sign in first before adding a routine"
-      );
-      setScreen("add");
-      return;
-    }
-
     try {
       setAnalysisError(null);
-      const processed = await Promise.all(files.slice(0, 4).map((f) => preprocessImageFile(f)));
-      await runGeminiExtraction(
-        processed.map((p) => ({ mimeType: p.mimeType, base64: p.base64 })),
-        processed.map((p) => p.dataUrl),
-        typeHint,
-        keepPhoto
-      );
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : "";
-      if (msg.startsWith("IMAGE_TOO_SMALL:")) {
-        const dims = msg.split(":")[1] ?? "";
-        setAnalysisError(
-          settings.language === "bn"
-            ? `ছবিটি অনেক ছোট (${dims}px)। অনুগ্রহ করে অন্তত ৮০০px চওড়া পরিষ্কার ছবি বা স্ক্রিনশট দিন।`
-            : `This image is too small (${dims}px). Please upload a clearer photo or full-resolution screenshot (at least 800px).`
-        );
-      } else {
-        setAnalysisError(
+      setSmallImageWarning(null);
+      const selectedFiles = files.slice(0, 4);
+      const imageHash = await computeFilesSha256BeforeEncode(selectedFiles);
+      const processed = await Promise.all(selectedFiles.map((f) => preprocessImageFile(f)));
+      const smallOnes = processed.filter((p) => p.isSmallImage);
+      const preparedImages = processed.map((p) => ({ mimeType: p.mimeType, base64: p.base64 }));
+      const photoUrls = processed.map((p) => p.dataUrl);
+
+      if (smallOnes.length > 0) {
+        const firstSmall = smallOnes[0];
+        const dims =
+          firstSmall.width && firstSmall.height
+            ? `${firstSmall.width}×${firstSmall.height}`
+            : "";
+        setSmallImageWarning({
+          images: preparedImages,
+          photoUrls,
+          typeHint,
+          keepPhoto,
+          dims,
+          imageHash,
+          hints: normalizeScanHints(scanHints) ?? undefined,
+        });
+        setScreen("add");
+        return;
+      }
+
+      await runGeminiExtraction(preparedImages, photoUrls, typeHint, keepPhoto, imageHash);
+    } catch {
+      setAnalysisError(
+        buildScanErrorPresentation(
+          undefined,
+          0,
           settings.language === "bn"
             ? "ছবিটি প্রসেস করা যায়নি। অনুগ্রহ করে JPG, PNG বা PDF ফাইল দিন।"
-            : "Could not read that file. Please try another JPG, PNG, or PDF."
-        );
-      }
+            : "Could not read that file. Please try another JPG, PNG, or PDF.",
+          settings.language
+        )
+      );
       setScreen("add");
     }
   };
 
   const handleStartManualRoutine = (typeHint: "auto" | RoutineType) => {
-    if (!isUserSignedIn()) {
-      showToast(
-        settings.language === "bn"
-          ? "রুটিন যোগ করার আগে সাইন ইন করুন"
-          : "Please sign in first before adding a routine"
-      );
-      setScreen("add");
-      return;
-    }
     setAnalysisError(null);
     setPendingReview({
-      title: typeHint === "exam" ? "My Exam Schedule" : "My Class Routine",
+      title:
+        typeHint === "exam"
+          ? settings.language === "bn"
+            ? "আমার পরীক্ষার রুটিন"
+            : "My Exam Schedule"
+          : settings.language === "bn"
+          ? "আমার ক্লাস রুটিন"
+          : "My Class Routine",
       type: typeHint === "exam" ? "exam" : "weekly",
       sectionsDetected: [],
       selectedSections: [],
@@ -878,6 +1235,7 @@ export default function App() {
       id: routineId,
       title: pendingReview.title,
       type: pendingReview.type,
+      institutionType: pendingReview.institutionType ?? null,
       createdAt: Date.now(),
       selectedSections: pendingReview.selectedSections,
       sectionsDetected: pendingReview.sectionsDetected,
@@ -894,6 +1252,11 @@ export default function App() {
 
     setRoutines((prev) => [newRoutine, ...prev]);
     setEntries((prev) => [...filteredEntries, ...prev]);
+    if (!settings.weekStartDayExplicit && pendingReview.institutionType) {
+      updateSettings({
+        weekStartDay: defaultWeekStartForInstitution(pendingReview.institutionType),
+      });
+    }
     setPendingReview(null);
     setScreen("home");
     showToast(
@@ -977,16 +1340,18 @@ export default function App() {
                   {localUserSession.name}
                 </span>
               </button>
-            ) : (
-              <GoogleSignInButton
-                variant="compact"
-                session={googleSession}
-                loading={googleAuthLoading}
-                language={settings.language}
-                onSignIn={handleGoogleSignIn}
-                onSignOut={handleGoogleSignOut}
-              />
-            )}
+            ) : googleOAuthConfigured ? (
+              <Suspense fallback={null}>
+                <LazyGoogleSignInButton
+                  variant="compact"
+                  session={googleSession}
+                  loading={googleAuthLoading}
+                  language={settings.language}
+                  onSignIn={handleGoogleSignIn}
+                  onSignOut={handleGoogleSignOut}
+                />
+              </Suspense>
+            ) : null}
             <PWAInstallButton language={settings.language} />
             <button
               type="button"
@@ -1011,12 +1376,17 @@ export default function App() {
             banglaDigits={settings.showBanglaDigits}
             snoozeMinutes={settings.snoozeMinutes}
             lockScreenPrivacy={settings.lockScreenPrivacy}
+            timeZone={settings.timeZone}
             onSnooze={() => {
               setPopupEntry(null);
-              showToast(`Snoozed ${settings.snoozeMinutes} min`);
+              showToast(
+                settings.language === "bn"
+                  ? `${formatDigits(settings.snoozeMinutes, settings.showBanglaDigits)} মি. স্নুজ হয়েছে`
+                  : `Snoozed ${settings.snoozeMinutes} min`
+              );
             }}
             onSkipToday={() => {
-              const dateIso = new Date().toISOString().slice(0, 10);
+              const dateIso = getDateIsoInTimeZone(new Date(), settings.timeZone);
               setSkippedList((prev) => [...new Set([...prev, `${popupEntry.id}|${dateIso}`])]);
               setPopupEntry(null);
             }}
@@ -1040,13 +1410,17 @@ export default function App() {
           ringtoneId={alarmEntry.kind === "exam" ? settings.examRingtoneId : settings.classRingtoneId}
           volumePercent={settings.alarmVolumePercent}
           gradualVolume={settings.alarmGradualVolume}
-          onDismiss={() => setAlarmEntry(null)}
+          onDismiss={handleDismissAlarm}
           onSnooze={() => {
             setAlarmEntry(null);
-            showToast(`Snoozed ${settings.snoozeMinutes} min`);
+            showToast(
+              settings.language === "bn"
+                ? `${formatDigits(settings.snoozeMinutes, settings.showBanglaDigits)} মি. স্নুজ হয়েছে`
+                : `Snoozed ${settings.snoozeMinutes} min`
+            );
           }}
           onSkipToday={() => {
-            const dateIso = new Date().toISOString().slice(0, 10);
+            const dateIso = getDateIsoInTimeZone(new Date(), settings.timeZone);
             setSkippedList((prev) => [...new Set([...prev, `${alarmEntry.id}|${dateIso}`])]);
             setAlarmEntry(null);
           }}
@@ -1070,10 +1444,71 @@ export default function App() {
           skippedKeys={skippedKeys}
           settings={settings}
           onUpdateSettings={updateSettings}
+          scanHints={scanHints}
+          onChangeScanHints={setScanHints}
           onAnalyzeFiles={handleAnalyzeFiles}
           onStartManualRoutine={handleStartManualRoutine}
           analysisError={analysisError}
           onClearAnalysisError={() => setAnalysisError(null)}
+          onOpenOwnKeySettings={() => {
+            setAnalysisError(null);
+            setScreen("settings");
+          }}
+          onRetryWithSharedFreeScan={() => {
+            if (lastAnalysisImages) {
+              void runGeminiExtraction(
+                lastAnalysisImages.images,
+                lastAnalysisImages.photoUrls,
+                lastAnalysisImages.typeHint,
+                lastAnalysisImages.keepPhoto,
+                lastAnalysisImages.imageHash,
+                { bypassUserKey: true, hintsOverride: lastAnalysisImages.hints }
+              );
+            } else {
+              setAnalysisError(null);
+              setScreen("add");
+            }
+          }}
+          userGeminiKey={userGeminiKey}
+          onSaveUserGeminiKey={async (rawKey) => {
+            const saved = await saveUserGeminiKey(rawKey);
+            setUserGeminiKey(saved);
+            setAnalysisError(null);
+            showToast(
+              settings.language === "bn"
+                ? "আপনার Gemini API key এই ডিভাইসে সেভ হয়েছে"
+                : "Your Gemini API key has been saved on this device"
+            );
+          }}
+          onTestUserGeminiKey={async (rawKey) => {
+            const { testUserGeminiKey } = await import("./services/directGemini");
+            return testUserGeminiKey(rawKey);
+          }}
+          onDeleteUserGeminiKey={async () => {
+            await deleteUserGeminiKey();
+            setUserGeminiKey(null);
+            setAnalysisError(null);
+            showToast(
+              settings.language === "bn"
+                ? "আপনার Gemini API key মুছে ফেলা হয়েছে"
+                : "Your Gemini API key has been deleted"
+            );
+          }}
+          smallImageWarning={smallImageWarning ? { dims: smallImageWarning.dims } : null}
+          onContinueSmallImage={() => {
+            if (!smallImageWarning) return;
+            const pending = smallImageWarning;
+            setSmallImageWarning(null);
+            void runGeminiExtraction(
+              pending.images,
+              pending.photoUrls,
+              pending.typeHint,
+              pending.keepPhoto,
+              pending.imageHash,
+              { hintsOverride: pending.hints }
+            );
+          }}
+          onDismissSmallImage={() => setSmallImageWarning(null)}
           analyzingStep={analyzingStep}
           pendingReview={pendingReview}
           onUpdatePendingReview={setPendingReview}
@@ -1088,17 +1523,19 @@ export default function App() {
                 lastAnalysisImages.images,
                 lastAnalysisImages.photoUrls,
                 lastAnalysisImages.typeHint,
-                lastAnalysisImages.keepPhoto
+                lastAnalysisImages.keepPhoto,
+                lastAnalysisImages.imageHash,
+                { hintsOverride: lastAnalysisImages.hints }
               );
             } else {
               setScreen("add");
             }
           }}
+          googleOAuthConfigured={googleOAuthConfigured}
           googleSession={googleSession}
           localUserSession={localUserSession}
           googleAuthLoading={googleAuthLoading}
           googleAuthError={googleAuthError}
-          googleProjectId={getGoogleProjectId()}
           onDismissGoogleAuthError={() => setGoogleAuthError(null)}
           onGoogleSignIn={handleGoogleSignIn}
           onLocalSignIn={handleLocalSignIn}
@@ -1145,26 +1582,24 @@ export default function App() {
           onOpenCrShare={(routine, list) =>
             setCrModal({ mode: "share", routine, entries: list })
           }
-          onOpenCrImport={() => {
-            if (!isUserSignedIn()) {
-              showToast(
-                settings.language === "bn"
-                  ? "রুটিন যোগ করার আগে সাইন ইন করুন"
-                  : "Please sign in first before adding a routine"
-              );
-              setScreen("add");
-              return;
-            }
-            setCrModal({ mode: "import" });
-          }}
-          onTriggerPopup={(entry) => setPopupEntry(entry)}
-          onTriggerAlarm={(entry) => setAlarmEntry(entry)}
+          onOpenCrImport={() => setCrModal({ mode: "import" })}
+          onTriggerPopup={handleTriggerPopup}
+          onTriggerAlarm={handleTriggerAlarm}
           offlineQueueCount={offlineQueue.length}
           onRetryOfflineQueue={() => {
             if (offlineQueue.length > 0) {
               const next = offlineQueue[0];
-              setOfflineQueue((prev) => prev.slice(1));
-              void runGeminiExtraction(next.images, next.photoUrls, next.typeHint, next.keepPhoto);
+              void removeOfflineUpload(next.id)
+                .then(setOfflineQueue)
+                .catch(() => setOfflineQueue((prev) => prev.filter((q) => q.id !== next.id)));
+              void runGeminiExtraction(
+                next.images,
+                next.photoUrls,
+                next.typeHint,
+                next.keepPhoto,
+                next.imageHash,
+                { hintsOverride: next.scanHints ?? undefined }
+              );
             }
           }}
           onRestoreFullBackup={(rawJson) => {
@@ -1192,16 +1627,22 @@ export default function App() {
             setEntries([]);
             setSkippedList([]);
             setOfflineQueue([]);
+            setUserGeminiKey(null);
+            setScanHints({});
             setSettings(DEFAULT_SETTINGS);
             try {
               localStorage.removeItem(STORAGE_KEYS.routines);
               localStorage.removeItem(STORAGE_KEYS.entries);
               localStorage.removeItem(STORAGE_KEYS.skipped);
               localStorage.removeItem(STORAGE_KEYS.settings);
-              localStorage.removeItem(OFFLINE_QUEUE_KEY);
+              localStorage.removeItem(STORAGE_KEYS.scanHints);
             } catch {
               // Ignore storage cleanup failures
             }
+            void clearOfflineQueue().catch(() => {});
+            void clearRoutineResultCache().catch(() => {});
+            void deleteUserGeminiKey().catch(() => {});
+            clearAiPaused();
             setScreen("home");
             showToast(
               settings.language === "bn"
@@ -1243,23 +1684,25 @@ export default function App() {
       </nav>
 
       {crModal && (
-        <CrShareModal
-          mode={crModal.mode}
-          routine={crModal.routine}
-          entries={crModal.entries}
-          language={settings.language}
-          onImportSuccess={(importedRoutine, importedEntries) => {
-            setRoutines((prev) => [importedRoutine, ...prev]);
-            setEntries((prev) => [...importedEntries, ...prev]);
-            setScreen("home");
-            showToast(
-              settings.language === "bn"
-                ? `অফলাইনে ইম্পোর্ট হয়েছে: ${importedRoutine.title}`
-                : `Imported offline: ${importedRoutine.title}`
-            );
-          }}
-          onClose={() => setCrModal(null)}
-        />
+        <Suspense fallback={null}>
+          <LazyCrShareModal
+            mode={crModal.mode}
+            routine={crModal.routine}
+            entries={crModal.entries}
+            language={settings.language}
+            onImportSuccess={(importedRoutine, importedEntries) => {
+              setRoutines((prev) => [importedRoutine, ...prev]);
+              setEntries((prev) => [...importedEntries, ...prev]);
+              setScreen("home");
+              showToast(
+                settings.language === "bn"
+                  ? `অফলাইনে ইম্পোর্ট হয়েছে: ${importedRoutine.title}`
+                  : `Imported offline: ${importedRoutine.title}`
+              );
+            }}
+            onClose={() => setCrModal(null)}
+          />
+        </Suspense>
       )}
     </div>
   );
